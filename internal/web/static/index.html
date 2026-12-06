@@ -55,22 +55,32 @@
           <h2>Connect Wyze Account</h2>
           <p class="muted">Generate a free <strong>Key ID</strong> and <strong>API Key</strong> at the <a href="https://developer-api-console.wyze.com" target="_blank" rel="noreferrer">Wyze Developer API Console</a>, then sign in below to auto-discover your Wyze cameras.</p>
           <div id="wyzeError" class="error-banner hidden"></div>
-          <form id="wyzeForm" class="stack">
+          <form id="wyzeForm" class="stack" autocomplete="off">
             <label>Account Label (optional)
-              <input type="text" id="wyzeName" placeholder="Home Wyze">
+              <input type="text" id="wyzeName" placeholder="Home Wyze" autocomplete="off">
             </label>
             <label>Wyze Email
-              <input type="email" id="wyzeEmail" required placeholder="you@example.com">
+              <input type="email" id="wyzeEmail" required placeholder="you@example.com" autocomplete="off" spellcheck="false">
+              <small id="hintEmail" class="field-hint muted"></small>
             </label>
             <label>Wyze Password
-              <input type="password" id="wyzePassword" placeholder="••••••••">
+              <div class="input-with-btn">
+                <input type="password" id="wyzePassword" placeholder="••••••••" autocomplete="new-password">
+                <button type="button" class="btn sm secondary toggle-vis" data-target="wyzePassword">Show</button>
+              </div>
+              <small id="hintPassword" class="field-hint muted"></small>
             </label>
             <div class="row-2">
               <label>Key ID (API ID)
-                <input type="text" id="wyzeApiId" placeholder="Wyze Developer Key ID (UUID)">
+                <input type="text" id="wyzeApiId" placeholder="36-char UUID" autocomplete="off" spellcheck="false">
+                <small id="hintApiId" class="field-hint muted"></small>
               </label>
               <label>API Key
-                <input type="password" id="wyzeApiKey" placeholder="Wyze Developer API Key">
+                <div class="input-with-btn">
+                  <input type="password" id="wyzeApiKey" placeholder="60-char API Key" autocomplete="new-password" spellcheck="false">
+                  <button type="button" class="btn sm secondary toggle-vis" data-target="wyzeApiKey">Show</button>
+                </div>
+                <small id="hintApiKey" class="field-hint muted"></small>
               </label>
             </div>
             <details class="advanced-box">

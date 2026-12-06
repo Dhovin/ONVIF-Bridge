@@ -19,11 +19,16 @@ func TestTripleMD5(t *testing.T) {
 	}
 }
 
+const (
+	testUUID   = "11111111-2222-3333-4444-555555555555"
+	testAPIKey = "abcdef1234567890abcdef1234567890abcdef1234567890"
+)
+
 func TestLoginAndDiscoverMock(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/user/login":
-			if r.Header.Get("Keyid") != "test-id" || r.Header.Get("Apikey") != "test-key" {
+			if r.Header.Get("Keyid") != testUUID || r.Header.Get("Apikey") != testAPIKey {
 				t.Fatalf("missing Keyid/Apikey headers: %v", r.Header)
 			}
 			var body map[string]string
@@ -100,8 +105,8 @@ func TestLoginAndDiscoverMock(t *testing.T) {
 	creds := map[string]string{
 		"email":    "user@example.com",
 		"password": "my-pass",
-		"api_id":   "test-id",
-		"api_key":  "test-key",
+		"api_id":   testUUID,
+		"api_key":  testAPIKey,
 	}
 
 	// Step 1: Expect MFA challenge
@@ -173,8 +178,8 @@ func TestLoginRateLimit429AndAccessTokenBypass(t *testing.T) {
 	_, _, err := prov.Authenticate(context.Background(), map[string]string{
 		"email":    "user@example.com",
 		"password": "secret",
-		"api_id":   "id1",
-		"api_key":  "key1",
+		"api_id":   testUUID,
+		"api_key":  testAPIKey,
 	}, "")
 	if err == nil || !strings.Contains(err.Error(), "HTTP 429") || !strings.Contains(err.Error(), "Retry-After: 900") {
 		t.Fatalf("expected formatted HTTP 429 error with Retry-After, got %v", err)
@@ -217,7 +222,7 @@ func TestClientWithProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithProxy failed: %v", err)
 	}
-	res, err := proxied.Login(context.Background(), "a@b.com", "pw", "id", "key", "", "", "")
+	res, err := proxied.Login(context.Background(), "a@b.com", "pw", testUUID, testAPIKey, "", "", "")
 	if err != nil {
 		t.Fatalf("proxied Login failed: %v", err)
 	}
@@ -317,5 +322,47 @@ func TestBridgeModeDiscovery(t *testing.T) {
 	}
 	if cams[1].MainStreamURL != "rtsp://127.0.0.1:8554/legacy-cam" || cams[1].Metadata["stream_backend"] != "wyze-bridge-rtsp" {
 		t.Fatalf("unexpected RTSP bridge cam: %+v", cams[1])
+	}
+}
+
+func TestSanitizeAndValidateLoginInputs(t *testing.T) {
+	email, pw, id, key, err := SanitizeAndValidateLoginInputs(
+		"  user@example.com\n ",
+		"  myPassword123!  ",
+		" 11111111-2222-3333-4444-555555555555 ",
+		" abcdef1234567890abcdef1234567890\t\n",
+	)
+	if err != nil {
+		t.Fatalf("expected valid sanitized inputs, got %v", err)
+	}
+	if email != "user@example.com" || pw != "myPassword123!" || id != testUUID || key != "abcdef1234567890abcdef1234567890" {
+		t.Fatalf("unexpected sanitized outputs: %q %q %q %q", email, pw, id, key)
+	}
+
+	// Swapped Key ID and API Key
+	if _, _, _, _, err := SanitizeAndValidateLoginInputs("user@example.com", "pw", testAPIKey, testUUID); err == nil || !strings.Contains(err.Error(), "swapped") {
+		t.Fatalf("expected swapped error, got %v", err)
+	}
+
+	// Truncated Key ID
+	if _, _, _, _, err := SanitizeAndValidateLoginInputs("user@example.com", "pw", "4281e5b8-61bd-438a-9704-d7ff00946", testAPIKey); err == nil || !strings.Contains(err.Error(), "36-character UUID") {
+		t.Fatalf("expected UUID length error, got %v", err)
+	}
+
+	// Truncated API Key
+	if _, _, _, _, err := SanitizeAndValidateLoginInputs("user@example.com", "pw", testUUID, "shortkey"); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncated API Key error, got %v", err)
+	}
+
+	// Invalid email
+	if _, _, _, _, err := SanitizeAndValidateLoginInputs("not-an-email", "pw", testUUID, testAPIKey); err == nil {
+		t.Fatalf("expected invalid email error")
+	}
+
+	// Lowercase wyze_proxy_url env fallback
+	t.Setenv("WYZE_PROXY_URL", "")
+	t.Setenv("wyze_proxy_url", " http://192.168.10.51:8118 ")
+	if got := effectiveProxy(map[string]string{}); got != "http://192.168.10.51:8118" {
+		t.Fatalf("expected lowercase wyze_proxy_url fallback, got %q", got)
 	}
 }

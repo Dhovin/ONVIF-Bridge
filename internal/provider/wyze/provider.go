@@ -30,27 +30,55 @@ func (p *Provider) Type() string        { return "wyze" }
 func (p *Provider) DisplayName() string { return "Wyze" }
 
 func effectiveProxy(creds map[string]string) string {
-	if p := strings.TrimSpace(creds["proxy_url"]); p != "" {
-		return p
+	for _, v := range []string{
+		creds["proxy_url"],
+		os.Getenv("WYZE_PROXY_URL"),
+		os.Getenv("wyze_proxy_url"),
+	} {
+		if p := StripWhitespace(v); p != "" {
+			return p
+		}
 	}
-	return strings.TrimSpace(os.Getenv("WYZE_PROXY_URL"))
+	return ""
 }
 
 func effectiveBridgeURL(creds map[string]string) string {
-	if b := strings.TrimSpace(creds["bridge_url"]); b != "" {
+	if b := StripWhitespace(creds["bridge_url"]); b != "" {
 		return b
 	}
-	return strings.TrimSpace(os.Getenv("WYZE_BRIDGE_URL"))
+	return StripWhitespace(os.Getenv("WYZE_BRIDGE_URL"))
 }
 
 // Authenticate logs into the Wyze account and returns tokens or an MFA challenge.
 // If creds["access_token"] is provided, it is used directly without calling /api/user/login.
 func (p *Provider) Authenticate(ctx context.Context, creds map[string]string, mfaCode string) (map[string]string, *provider.AuthChallenge, error) {
-	if tok := strings.TrimSpace(creds["access_token"]); tok != "" {
+	if tok := StripWhitespace(creds["access_token"]); tok != "" {
 		return map[string]string{
 			"access_token":  tok,
-			"refresh_token": strings.TrimSpace(creds["refresh_token"]),
+			"refresh_token": StripWhitespace(creds["refresh_token"]),
 		}, nil, nil
+	}
+
+	// Persist sanitized credentials back into creds map so stored config stays clean.
+	if creds != nil {
+		if creds["email"] != "" {
+			creds["email"] = StripWhitespace(creds["email"])
+		}
+		if creds["password"] != "" {
+			creds["password"] = strings.TrimSpace(creds["password"])
+		}
+		if creds["api_id"] != "" {
+			creds["api_id"] = StripWhitespace(creds["api_id"])
+		}
+		if creds["api_key"] != "" {
+			creds["api_key"] = StripWhitespace(creds["api_key"])
+		}
+		if creds["proxy_url"] != "" {
+			creds["proxy_url"] = StripWhitespace(creds["proxy_url"])
+		}
+		if creds["bridge_url"] != "" {
+			creds["bridge_url"] = StripWhitespace(creds["bridge_url"])
+		}
 	}
 
 	client, err := p.client.WithProxy(effectiveProxy(creds))

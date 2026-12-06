@@ -217,6 +217,75 @@ function fillSettings(s) {
   $("setOnvifPass").value = s.default_onvif_pass || "onvif1234";
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function stripAllSpaces(v) {
+  return String(v ?? "").replace(/\s+/g, "");
+}
+
+// Show/hide password & API key toggles
+document.querySelectorAll(".toggle-vis").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const inp = $(btn.dataset.target);
+    if (!inp) return;
+    const isHidden = inp.type === "password";
+    inp.type = isHidden ? "text" : "password";
+    btn.textContent = isHidden ? "Hide" : "Show";
+  });
+});
+
+// Auto-strip spaces on non-password Wyze fields & trim leading/trailing spaces on password
+["wyzeEmail", "wyzeApiId", "wyzeApiKey", "wyzeProxyUrl", "wyzeBridgeUrl", "wyzeAccessToken", "wyzeRefreshToken"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  const clean = () => {
+    const cleaned = stripAllSpaces(el.value);
+    if (el.value !== cleaned) el.value = cleaned;
+    validateWyzeHints();
+  };
+  el.addEventListener("input", clean);
+  el.addEventListener("blur", clean);
+});
+
+$("wyzePassword").addEventListener("blur", () => {
+  const trimmed = $("wyzePassword").value.trim();
+  if ($("wyzePassword").value !== trimmed) $("wyzePassword").value = trimmed;
+  validateWyzeHints();
+});
+$("wyzePassword").addEventListener("input", validateWyzeHints);
+
+function setHint(id, text, cls) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "field-hint " + (cls || "muted");
+}
+
+function validateWyzeHints() {
+  const email = stripAllSpaces($("wyzeEmail").value);
+  const pw = $("wyzePassword").value.trim();
+  const apiId = stripAllSpaces($("wyzeApiId").value);
+  const apiKey = stripAllSpaces($("wyzeApiKey").value);
+
+  if (!email) setHint("hintEmail", "", "muted");
+  else if (EMAIL_RE.test(email)) setHint("hintEmail", "Valid email", "ok");
+  else setHint("hintEmail", "Invalid email format", "err");
+
+  if (!pw) setHint("hintPassword", "", "muted");
+  else setHint("hintPassword", `${pw.length} chars`, "muted");
+
+  if (!apiId) setHint("hintApiId", "", "muted");
+  else if (UUID_RE.test(apiId)) setHint("hintApiId", "36/36 UUID ✓", "ok");
+  else if (apiId.length > 36) setHint("hintApiId", `${apiId.length}/36 chars (too long or looks like API Key?)`, "err");
+  else setHint("hintApiId", `${apiId.length}/36 chars — must be a full UUID`, "err");
+
+  if (!apiKey) setHint("hintApiKey", "", "muted");
+  else if (UUID_RE.test(apiKey)) setHint("hintApiKey", "Looks like a UUID — did you swap Key ID and API Key?", "err");
+  else if (apiKey.length < 20) setHint("hintApiKey", `${apiKey.length} chars (looks truncated; expected ~60)`, "err");
+  else setHint("hintApiKey", `${apiKey.length} chars ✓`, "ok");
+}
+
 // Wyze connect form
 $("wyzeForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -225,15 +294,49 @@ $("wyzeForm").addEventListener("submit", async (e) => {
   errBox.classList.add("hidden");
   errBox.textContent = "";
 
-  const accessToken = $("wyzeAccessToken").value.trim();
-  const password = $("wyzePassword").value;
-  const apiId = $("wyzeApiId").value.trim();
-  const apiKey = $("wyzeApiKey").value.trim();
+  const email = stripAllSpaces($("wyzeEmail").value);
+  const password = $("wyzePassword").value.trim();
+  const apiId = stripAllSpaces($("wyzeApiId").value);
+  const apiKey = stripAllSpaces($("wyzeApiKey").value);
+  const proxyUrl = stripAllSpaces($("wyzeProxyUrl").value);
+  const bridgeUrl = stripAllSpaces($("wyzeBridgeUrl").value);
+  const accessToken = stripAllSpaces($("wyzeAccessToken").value);
+  const refreshToken = stripAllSpaces($("wyzeRefreshToken").value);
 
-  if (!accessToken && (!password || !apiId || !apiKey)) {
-    errBox.textContent = "Enter Password, Key ID, and API Key (or provide an existing Access Token under Advanced).";
+  $("wyzeEmail").value = email;
+  $("wyzePassword").value = password;
+  $("wyzeApiId").value = apiId;
+  $("wyzeApiKey").value = apiKey;
+  $("wyzeProxyUrl").value = proxyUrl;
+  $("wyzeBridgeUrl").value = bridgeUrl;
+  $("wyzeAccessToken").value = accessToken;
+  $("wyzeRefreshToken").value = refreshToken;
+  validateWyzeHints();
+
+  const showErr = (msg) => {
+    errBox.textContent = msg;
     errBox.classList.remove("hidden");
-    return;
+  };
+
+  if (!EMAIL_RE.test(email)) {
+    return showErr("Please enter a valid Wyze email address.");
+  }
+  if (!accessToken) {
+    if (!password || !apiId || !apiKey) {
+      return showErr("Enter Password, Key ID, and API Key (or provide an existing Access Token under Advanced).");
+    }
+    if (!UUID_RE.test(apiId)) {
+      if (UUID_RE.test(apiKey)) {
+        return showErr("Key ID and API Key appear to be swapped (Key ID must be the 36-character UUID).");
+      }
+      return showErr(`Key ID must be a 36-character UUID (currently ${apiId.length} characters).`);
+    }
+    if (UUID_RE.test(apiKey)) {
+      return showErr("API Key looks like a UUID; paste the 60-character API Key from the Wyze Developer Console.");
+    }
+    if (apiKey.length < 20) {
+      return showErr(`API Key looks truncated (${apiKey.length} characters; Wyze API Keys are typically 60 characters).`);
+    }
   }
 
   btn.disabled = true;
@@ -242,14 +345,14 @@ $("wyzeForm").addEventListener("submit", async (e) => {
       provider: "wyze",
       name: $("wyzeName").value.trim(),
       credentials: {
-        email: $("wyzeEmail").value.trim(),
+        email,
         password,
         api_id: apiId,
         api_key: apiKey,
-        proxy_url: $("wyzeProxyUrl").value.trim(),
-        bridge_url: $("wyzeBridgeUrl").value.trim(),
+        proxy_url: proxyUrl,
+        bridge_url: bridgeUrl,
         access_token: accessToken,
-        refresh_token: $("wyzeRefreshToken").value.trim(),
+        refresh_token: refreshToken,
         dtls: $("wyzeDtls").checked ? "true" : "false",
       },
     };
@@ -260,18 +363,17 @@ $("wyzeForm").addEventListener("submit", async (e) => {
       $("mfaCode").value = "";
       $("modalMfa").classList.remove("hidden");
     } else if (res.sync_error) {
-      errBox.textContent = "Connected account, but camera discovery failed: " + res.sync_error;
-      errBox.classList.remove("hidden");
+      showErr("Connected account, but camera discovery failed: " + res.sync_error);
       refreshAll();
     } else {
       toast(`Connected Wyze & discovered ${(res.cameras || []).length} camera(s)`);
       $("wyzeForm").reset();
       $("wyzeDtls").checked = true;
+      validateWyzeHints();
       refreshAll();
     }
   } catch (err) {
-    errBox.textContent = "Wyze login failed: " + err.message;
-    errBox.classList.remove("hidden");
+    showErr("Wyze login failed: " + err.message);
     toast("Wyze login failed: " + err.message, true);
   } finally {
     btn.disabled = false;

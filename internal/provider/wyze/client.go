@@ -12,8 +12,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	emailRegex = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+	uuidRegex  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
 const (
@@ -175,26 +181,60 @@ type loginResponse struct {
 	Message      string `json:"msg"`
 }
 
+// StripWhitespace removes all whitespace characters (spaces, tabs, newlines) from s.
+func StripWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
+// SanitizeAndValidateLoginInputs strips accidental whitespace and verifies Wyze credential formatting.
+func SanitizeAndValidateLoginInputs(email, password, apiID, apiKey string) (string, string, string, string, error) {
+	cleanEmail := StripWhitespace(email)
+	cleanPassword := strings.TrimSpace(password)
+	cleanAPIID := StripWhitespace(apiID)
+	cleanAPIKey := StripWhitespace(apiKey)
+
+	if cleanEmail == "" || !emailRegex.MatchString(cleanEmail) {
+		return "", "", "", "", errors.New("wyze email address is invalid")
+	}
+	if cleanPassword == "" {
+		return "", "", "", "", errors.New("wyze password is required")
+	}
+	if cleanAPIID == "" || cleanAPIKey == "" {
+		return "", "", "", "", errors.New("wyze Key ID and API Key from developer-api-console.wyze.com are required")
+	}
+	if !uuidRegex.MatchString(cleanAPIID) {
+		if uuidRegex.MatchString(cleanAPIKey) {
+			return "", "", "", "", errors.New("Key ID and API Key appear to be swapped (Key ID must be the 36-character UUID)")
+		}
+		return "", "", "", "", fmt.Errorf("Key ID must be a 36-character UUID (got %d characters)", len(cleanAPIID))
+	}
+	if uuidRegex.MatchString(cleanAPIKey) {
+		return "", "", "", "", errors.New("API Key looks like a UUID; paste the secret API Key from the Wyze Developer Console instead")
+	}
+	if len(cleanAPIKey) < 20 {
+		return "", "", "", "", fmt.Errorf("API Key looks truncated (got %d characters; Wyze API Keys are typically 60 characters)", len(cleanAPIKey))
+	}
+	return cleanEmail, cleanPassword, cleanAPIID, cleanAPIKey, nil
+}
+
 // Login authenticates against Wyze using Email, Password, API ID, API Key, and optional MFA parameters.
 func (c *Client) Login(ctx context.Context, email, password, apiID, apiKey, mfaType, verificationID, mfaCode string) (*LoginResult, error) {
-	if strings.TrimSpace(email) == "" || strings.TrimSpace(password) == "" {
-		return nil, errors.New("wyze email and password are required")
-	}
-	if strings.TrimSpace(apiID) == "" || strings.TrimSpace(apiKey) == "" {
-		return nil, errors.New("wyze API ID and API Key from developer-api-console.wyze.com are required")
+	cleanEmail, cleanPassword, cleanAPIID, cleanAPIKey, err := SanitizeAndValidateLoginInputs(email, password, apiID, apiKey)
+	if err != nil {
+		return nil, err
 	}
 
 	payload := loginRequest{
-		Email:    strings.TrimSpace(email),
-		Password: TripleMD5(password),
+		Email:    cleanEmail,
+		Password: TripleMD5(cleanPassword),
 	}
-	if strings.TrimSpace(mfaCode) != "" {
+	if cleanMFA := StripWhitespace(mfaCode); cleanMFA != "" {
 		if mfaType == "" {
 			mfaType = "TotpVerificationCode"
 		}
 		payload.MFAType = mfaType
-		payload.VerificationID = verificationID
-		payload.VerificationCode = strings.TrimSpace(mfaCode)
+		payload.VerificationID = strings.TrimSpace(verificationID)
+		payload.VerificationCode = cleanMFA
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -209,8 +249,8 @@ func (c *Client) Login(ctx context.Context, email, password, apiID, apiKey, mfaT
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Keyid", strings.TrimSpace(apiID))
-	req.Header.Set("Apikey", strings.TrimSpace(apiKey))
+	req.Header.Set("Keyid", cleanAPIID)
+	req.Header.Set("Apikey", cleanAPIKey)
 	req.Header.Set("User-Agent", "onvif-bridge/1.0")
 
 	resp, err := c.HTTPClient.Do(req)
@@ -265,12 +305,23 @@ func (c *Client) Login(ctx context.Context, email, password, apiID, apiKey, mfaT
 	}
 
 	if resp.StatusCode >= 400 || parsed.AccessToken == "" {
+		slog.Warn("wyze login rejected",
+			"http_status", resp.StatusCode,
+			"wyze_error_code", parsed.ErrorCode,
+			"email_len", len(cleanEmail),
+			"password_len", len(cleanPassword),
+			"api_id_len", len(cleanAPIID),
+			"api_key_len", len(cleanAPIKey),
+		)
 		msg := parsed.Description
 		if msg == "" {
 			msg = parsed.Message
 		}
 		if msg == "" {
 			msg = strings.TrimSpace(string(respBytes))
+		}
+		if parsed.ErrorCode != 0 {
+			return nil, fmt.Errorf("wyze login failed (HTTP %d, code %d): %s", resp.StatusCode, parsed.ErrorCode, msg)
 		}
 		return nil, fmt.Errorf("wyze login failed (HTTP %d): %s", resp.StatusCode, msg)
 	}
