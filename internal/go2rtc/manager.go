@@ -1,0 +1,308 @@
+package go2rtc
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
+)
+
+type wyzeAccountConfig struct {
+	APIID    string `yaml:"api_id"`
+	APIKey   string `yaml:"api_key"`
+	Password string `yaml:"password"`
+}
+
+type go2rtcConfig struct {
+	API struct {
+		Listen string `yaml:"listen"`
+	} `yaml:"api"`
+	RTSP struct {
+		Listen string `yaml:"listen"`
+	} `yaml:"rtsp"`
+	Log struct {
+		Format string `yaml:"format"`
+		Level  string `yaml:"level"`
+	} `yaml:"log"`
+	Wyze    map[string]wyzeAccountConfig `yaml:"wyze,omitempty"`
+	Streams map[string]string            `yaml:"streams,omitempty"`
+}
+
+// Manager supervises the embedded go2rtc binary (or connects to an external one).
+type Manager struct {
+	boot   config.BootstrapConfig
+	client *Client
+	logger *slog.Logger
+
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	running     bool
+	lastErr     string
+	reloading   bool
+	reloadDone  chan struct{}
+	parentCtx   context.Context
+	hasLocalBin bool
+}
+
+// NewManager creates a go2rtc Manager.
+func NewManager(boot config.BootstrapConfig, logger *slog.Logger) *Manager {
+	apiURL := boot.Go2RTCURL
+	if apiURL == "" {
+		apiURL = fmt.Sprintf("http://127.0.0.1:%d", boot.Go2RTCAPIPort)
+	}
+	return &Manager{
+		boot:   boot,
+		client: NewClient(apiURL),
+		logger: logger,
+	}
+}
+
+// Client returns the REST client for go2rtc.
+func (m *Manager) Client() *Client {
+	return m.client
+}
+
+// WriteConfig serializes go2rtc.yaml inside DataDir from the current application state.
+func (m *Manager) WriteConfig(st config.State) (string, error) {
+	var cfg go2rtcConfig
+	cfg.API.Listen = fmt.Sprintf("127.0.0.1:%d", m.boot.Go2RTCAPIPort)
+	cfg.RTSP.Listen = fmt.Sprintf(":%d", st.Settings.Go2RTCRTSPPort)
+	cfg.Log.Format = "text"
+	cfg.Log.Level = "info"
+
+	wyzeMap := make(map[string]wyzeAccountConfig)
+	for _, acc := range st.Accounts {
+		if acc.Provider != "wyze" {
+			continue
+		}
+		email := acc.Credentials["email"]
+		if email == "" {
+			continue
+		}
+		wyzeMap[email] = wyzeAccountConfig{
+			APIID:    acc.Credentials["api_id"],
+			APIKey:   acc.Credentials["api_key"],
+			Password: acc.Credentials["password"],
+		}
+	}
+	if len(wyzeMap) > 0 {
+		cfg.Wyze = wyzeMap
+	}
+
+	streams := make(map[string]string)
+	for _, cam := range st.Cameras {
+		if !cam.Enabled {
+			continue
+		}
+		if cam.MainStreamURL != "" {
+			streams[cam.Slug+"_main"] = BuildStreamSource(cam.MainStreamURL, cam.CodecMode, cam.AudioEnabled)
+		}
+		if cam.SubStreamURL != "" {
+			streams[cam.Slug+"_sub"] = BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
+		}
+	}
+	if len(streams) > 0 {
+		cfg.Streams = streams
+	}
+
+	raw, err := yaml.Marshal(&cfg)
+	if err != nil {
+		return "", fmt.Errorf("marshal go2rtc.yaml: %w", err)
+	}
+	cfgPath := filepath.Join(m.boot.DataDir, "go2rtc.yaml")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		return "", fmt.Errorf("write go2rtc.yaml: %w", err)
+	}
+	return cfgPath, nil
+}
+
+// Start launches and supervises go2rtc until ctx is cancelled.
+// If GO2RTC_URL is configured or the binary is absent, it operates in external mode without failing.
+func (m *Manager) Start(ctx context.Context, initialState config.State) error {
+	cfgPath, err := m.WriteConfig(initialState)
+	if err != nil {
+		return err
+	}
+
+	if m.boot.Go2RTCURL != "" {
+		m.logger.Info("using external go2rtc instance", "url", m.boot.Go2RTCURL)
+		return nil
+	}
+
+	if _, err := os.Stat(m.boot.Go2RTCBin); err != nil {
+		m.logger.Warn("embedded go2rtc binary not found; running without local go2rtc process", "path", m.boot.Go2RTCBin)
+		m.setStatus(false, "go2rtc binary not found")
+		return nil
+	}
+
+	m.mu.Lock()
+	m.parentCtx = ctx
+	m.hasLocalBin = true
+	m.mu.Unlock()
+
+	readyCh := make(chan struct{})
+	var once sync.Once
+
+	go m.superviseLoop(ctx, cfgPath, func() {
+		once.Do(func() { close(readyCh) })
+	})
+
+	select {
+	case <-readyCh:
+		return nil
+	case <-time.After(8 * time.Second):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Reload rewrites go2rtc.yaml and restarts the supervised local go2rtc process
+// so trusted local sources (exec:, ffmpeg:) take effect cleanly.
+func (m *Manager) Reload(ctx context.Context, st config.State) error {
+	if _, err := m.WriteConfig(st); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if !m.hasLocalBin || m.cmd == nil || m.cmd.Process == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	m.reloading = true
+	m.reloadDone = done
+	proc := m.cmd.Process
+	m.mu.Unlock()
+
+	m.logger.Info("reloading embedded go2rtc configuration")
+	_ = proc.Kill()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+// NeedsYAMLReload reports whether a stream URL uses a local trusted producer (exec:/ffmpeg:)
+// that go2rtc rejects via its REST API and therefore requires go2rtc.yaml reload.
+func NeedsYAMLReload(cam config.Camera) bool {
+	mainSrc := BuildStreamSource(cam.MainStreamURL, cam.CodecMode, cam.AudioEnabled)
+	subSrc := BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
+	return isTrustedOnlySource(mainSrc) || isTrustedOnlySource(subSrc)
+}
+
+func isTrustedOnlySource(src string) bool {
+	return strings.HasPrefix(src, "exec:") || strings.HasPrefix(src, "ffmpeg:") || strings.HasPrefix(src, "expr:")
+}
+
+func (m *Manager) superviseLoop(ctx context.Context, cfgPath string, onReady func()) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		cmd := exec.CommandContext(ctx, m.boot.Go2RTCBin, "-config", cfgPath)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+
+		m.logger.Info("starting embedded go2rtc", "bin", m.boot.Go2RTCBin, "config", cfgPath)
+		if err := cmd.Start(); err != nil {
+			m.setStatus(false, err.Error())
+			m.logger.Error("failed to start go2rtc", "error", err)
+		} else {
+			m.mu.Lock()
+			m.cmd = cmd
+			m.running = true
+			m.lastErr = ""
+			m.mu.Unlock()
+
+			go func() {
+				for i := 0; i < 30; i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					hctx, cancel := context.WithTimeout(ctx, time.Second)
+					err := m.client.Health(hctx)
+					cancel()
+					if err == nil {
+						onReady()
+						m.mu.Lock()
+						if m.reloadDone != nil {
+							close(m.reloadDone)
+							m.reloadDone = nil
+						}
+						m.mu.Unlock()
+						return
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}()
+
+			err = cmd.Wait()
+			if ctx.Err() != nil {
+				m.setStatus(false, "")
+				return
+			}
+
+			m.mu.Lock()
+			wasReloading := m.reloading
+			m.reloading = false
+			m.mu.Unlock()
+
+			if wasReloading {
+				m.setStatus(false, "")
+				backoff = time.Second
+				continue
+			}
+
+			errMsg := "exited cleanly"
+			if err != nil {
+				errMsg = err.Error()
+			}
+			m.setStatus(false, errMsg)
+			m.logger.Warn("go2rtc exited unexpectedly, restarting", "error", errMsg, "backoff", backoff)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (m *Manager) setStatus(running bool, lastErr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.running = running
+	m.lastErr = lastErr
+}
+
+// Status returns whether go2rtc is healthy and any last startup/exit error.
+func (m *Manager) Status(ctx context.Context) (healthy bool, running bool, lastErr string) {
+	m.mu.Lock()
+	running = m.running
+	lastErr = m.lastErr
+	m.mu.Unlock()
+
+	hctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	healthy = m.client.Health(hctx) == nil
+	return healthy, running, lastErr
+}

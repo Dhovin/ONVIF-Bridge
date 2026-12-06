@@ -1,0 +1,321 @@
+package wyze
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestTripleMD5(t *testing.T) {
+	got := TripleMD5("secret123")
+	if len(got) != 32 {
+		t.Fatalf("expected 32-char hex digest, got %q", got)
+	}
+	if TripleMD5("md5:deadbeef") != "deadbeef" {
+		t.Fatalf("expected md5: prefix passthrough")
+	}
+}
+
+func TestLoginAndDiscoverMock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/login":
+			if r.Header.Get("Keyid") != "test-id" || r.Header.Get("Apikey") != "test-key" {
+				t.Fatalf("missing Keyid/Apikey headers: %v", r.Header)
+			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["password"] != TripleMD5("my-pass") {
+				t.Fatalf("expected triple-md5 password, got %s", body["password"])
+			}
+			if body["verification_code"] == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"mfa_options": []string{"TotpVerificationCode"},
+					"mfa_details": map[string]any{
+						"totp_apps": []map[string]string{{"app_id": "totp-app-1"}},
+					},
+				})
+				return
+			}
+			if body["verification_code"] != "654321" || body["verification_id"] != "totp-app-1" {
+				t.Fatalf("unexpected MFA body: %+v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "tok-abc",
+				"refresh_token": "ref-xyz",
+				"user_id":       "usr-1",
+			})
+
+		case "/app/v2/home_page/get_object_list":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["access_token"] != "tok-abc" {
+				t.Fatalf("expected access_token tok-abc, got %v", body["access_token"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"data": map[string]any{
+					"device_list": []map[string]any{
+						{
+							"mac":           "2CAA8E998877",
+							"nickname":      "Garage Cam",
+							"product_type":  "Camera",
+							"product_model": "HL_CAM4",
+							"firmware_ver":  "4.52.9.100",
+							"enr":           "ENRKEY123",
+							"conn_state":    1,
+							"device_params": map[string]any{
+								"ip":        "192.168.1.77",
+								"p2p_id":    "WYZEUID9988",
+								"dtls_flag": 1,
+							},
+						},
+						{
+							"mac":           "2CAA8E000001",
+							"nickname":      "Living Room Plug",
+							"product_type":  "Plug",
+							"product_model": "WLPP1",
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = srv.URL
+	client.APIBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	creds := map[string]string{
+		"email":    "user@example.com",
+		"password": "my-pass",
+		"api_id":   "test-id",
+		"api_key":  "test-key",
+	}
+
+	// Step 1: Expect MFA challenge
+	mfaState, challenge, err := prov.Authenticate(context.Background(), creds, "")
+	if err != nil {
+		t.Fatalf("Authenticate step 1 failed: %v", err)
+	}
+	if challenge == nil || challenge.Type != "TotpVerificationCode" {
+		t.Fatalf("expected TOTP MFA challenge, got %+v", challenge)
+	}
+
+	// Step 2: Submit MFA code
+	creds["mfa_type"] = mfaState["mfa_type"]
+	creds["verification_id"] = mfaState["verification_id"]
+	tokens, challenge2, err := prov.Authenticate(context.Background(), creds, "654321")
+	if err != nil {
+		t.Fatalf("Authenticate step 2 failed: %v", err)
+	}
+	if challenge2 != nil {
+		t.Fatalf("expected no challenge after MFA code")
+	}
+	if tokens["access_token"] != "tok-abc" {
+		t.Fatalf("unexpected access token: %+v", tokens)
+	}
+
+	// Step 3: Discover cameras (plug should be filtered out)
+	cams, err := prov.Discover(context.Background(), creds, tokens)
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if len(cams) != 1 {
+		t.Fatalf("expected 1 camera, got %d", len(cams))
+	}
+	c := cams[0]
+	if c.Name != "Garage Cam" || c.DeviceID != "2CAA8E998877" || !c.Online {
+		t.Fatalf("unexpected camera metadata: %+v", c)
+	}
+	if !strings.HasPrefix(c.MainStreamURL, "wyze://192.168.1.77?") ||
+		!strings.Contains(c.MainStreamURL, "uid=WYZEUID9988") ||
+		!strings.Contains(c.MainStreamURL, "enr=ENRKEY123") ||
+		!strings.Contains(c.MainStreamURL, "dtls=true") ||
+		!strings.Contains(c.MainStreamURL, "subtype=hd") {
+		t.Fatalf("unexpected MainStreamURL: %s", c.MainStreamURL)
+	}
+	if !strings.Contains(c.SubStreamURL, "subtype=sd") {
+		t.Fatalf("expected subtype=sd in SubStreamURL: %s", c.SubStreamURL)
+	}
+}
+
+func TestLoginRateLimit429AndAccessTokenBypass(t *testing.T) {
+	loginCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/user/login" {
+			loginCalled = true
+			w.Header().Set("Retry-After", "900")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = srv.URL
+	client.APIBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	_, _, err := prov.Authenticate(context.Background(), map[string]string{
+		"email":    "user@example.com",
+		"password": "secret",
+		"api_id":   "id1",
+		"api_key":  "key1",
+	}, "")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 429") || !strings.Contains(err.Error(), "Retry-After: 900") {
+		t.Fatalf("expected formatted HTTP 429 error with Retry-After, got %v", err)
+	}
+	if !loginCalled {
+		t.Fatalf("expected login endpoint to be called")
+	}
+
+	// Verify direct access_token bypasses /api/user/login completely.
+	loginCalled = false
+	toks, ch, err := prov.Authenticate(context.Background(), map[string]string{
+		"email":        "user@example.com",
+		"access_token": "direct-token-123",
+	}, "")
+	if err != nil || ch != nil || toks["access_token"] != "direct-token-123" {
+		t.Fatalf("unexpected access_token bypass result: toks=%+v ch=%v err=%v", toks, ch, err)
+	}
+	if loginCalled {
+		t.Fatalf("expected /api/user/login NOT to be called when access_token is supplied")
+	}
+}
+
+func TestClientWithProxy(t *testing.T) {
+	proxyHit := false
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"access_token":"proxied-tok","refresh_token":"proxied-ref","user_id":"u1"}`))
+	}))
+	defer proxySrv.Close()
+
+	base := NewClient()
+	base.AuthBaseURL = "http://wyze-target.invalid"
+
+	if _, err := base.WithProxy("ftp://127.0.0.1:21"); err == nil {
+		t.Fatalf("expected error for unsupported proxy scheme")
+	}
+
+	proxied, err := base.WithProxy(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("WithProxy failed: %v", err)
+	}
+	res, err := proxied.Login(context.Background(), "a@b.com", "pw", "id", "key", "", "", "")
+	if err != nil {
+		t.Fatalf("proxied Login failed: %v", err)
+	}
+	if !proxyHit || res.AccessToken != "proxied-tok" {
+		t.Fatalf("expected request to hit proxy and return proxied-tok, hit=%v res=%+v", proxyHit, res)
+	}
+}
+
+func TestBridgeModeDiscovery(t *testing.T) {
+	wyzeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/v2/home_page/get_object_list" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"data": map[string]any{
+					"device_list": []map[string]any{
+						{
+							"mac":           "80482C28CE69",
+							"nickname":      "Back Yard Cam",
+							"product_type":  "Camera",
+							"product_model": "HL_CAM4",
+							"firmware_ver":  "4.52.9.100",
+							"enr":           "ENR123",
+							"conn_state":    1,
+							"device_params": map[string]any{"ip": "10.1.20.46", "p2p_id": "UID1", "dtls_flag": 1},
+						},
+						{
+							"mac":           "2CAA8EE7B8C1",
+							"nickname":      "Legacy Cam",
+							"product_type":  "Camera",
+							"product_model": "WYZEC1-JZ",
+							"firmware_ver":  "4.9.9.100",
+							"enr":           "ENR456",
+							"conn_state":    1,
+							"device_params": map[string]any{"ip": "10.1.20.47", "p2p_id": "UID2", "dtls_flag": 0},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer wyzeAPI.Close()
+
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cameras": map[string]any{
+					"back-yard-cam": map[string]any{
+						"mac":           "80482C28CE69",
+						"name_uri":      "back-yard-cam",
+						"nickname":      "Back Yard Cam",
+						"product_model": "HL_CAM4",
+						"enabled":       true,
+						"webrtc":        true,
+						"is_2k":         true,
+					},
+					"legacy-cam": map[string]any{
+						"mac":           "2CAA8EE7B8C1",
+						"name_uri":      "legacy-cam",
+						"nickname":      "Legacy Cam",
+						"product_model": "WYZEC1-JZ",
+						"enabled":       true,
+						"webrtc":        false,
+						"is_2k":         false,
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer bridgeSrv.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = wyzeAPI.URL
+	client.APIBaseURL = wyzeAPI.URL
+	prov := NewProviderWithClient(client)
+
+	cams, err := prov.Discover(context.Background(), map[string]string{
+		"bridge_url": bridgeSrv.URL,
+	}, map[string]string{
+		"access_token": "tok-1",
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if len(cams) != 2 {
+		t.Fatalf("expected 2 cameras, got %d", len(cams))
+	}
+	wantKVS := "webrtc:" + bridgeSrv.URL + "/signaling/back-yard-cam?kvs#format=wyze"
+	if cams[0].MainStreamURL != wantKVS || cams[0].SubStreamURL != "" || cams[0].Width != 2560 || cams[0].Height != 1440 {
+		t.Fatalf("unexpected KVS bridge cam: %+v (want url=%s)", cams[0], wantKVS)
+	}
+	if cams[0].Metadata["stream_backend"] != "wyze-bridge-kvs" {
+		t.Fatalf("expected wyze-bridge-kvs, got %q", cams[0].Metadata["stream_backend"])
+	}
+	if cams[1].MainStreamURL != "rtsp://127.0.0.1:8554/legacy-cam" || cams[1].Metadata["stream_backend"] != "wyze-bridge-rtsp" {
+		t.Fatalf("unexpected RTSP bridge cam: %+v", cams[1])
+	}
+}

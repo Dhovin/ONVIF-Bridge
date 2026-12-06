@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ONVIF Bridge — Wyze &amp; Cloud Cameras for UniFi Protect</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>ONVIF Bridge</h1>
+        <p class="subtitle">Wyze &amp; RTSP Virtual ONVIF Gateway for UniFi Protect</p>
+      </div>
+    </div>
+    <div class="status-pills" id="statusPills">
+      <span class="pill" id="pillGo2rtc">go2rtc: checking...</span>
+      <span class="pill" id="pillNet">Mode: --</span>
+      <span class="pill" id="pillCams">0 Cameras</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="cameras">Cameras</button>
+    <button class="tab" data-tab="accounts">Accounts</button>
+    <button class="tab" data-tab="settings">Settings</button>
+  </nav>
+
+  <main class="container">
+    <!-- CAMERAS TAB -->
+    <section id="tab-cameras" class="tab-panel active">
+      <div class="panel-header">
+        <div>
+          <h2>Virtual ONVIF Cameras</h2>
+          <p class="muted">Adopt these cameras in UniFi Protect under <strong>Third-Party Cameras</strong> or <strong>Advanced Adoption</strong> using each camera's IP:Port &amp; credentials.</p>
+        </div>
+        <div class="actions">
+          <button class="btn secondary" id="btnAddTestCam">+ Test Pattern Cam</button>
+          <button class="btn primary" id="btnAddStream">+ Add Stream</button>
+        </div>
+      </div>
+      <div id="camerasGrid" class="cam-grid"></div>
+      <div id="camerasEmpty" class="empty-state hidden">
+        <h3>No cameras configured yet</h3>
+        <p>Connect your Wyze account under the <strong>Accounts</strong> tab, or add a custom RTSP / Test Pattern stream.</p>
+      </div>
+    </section>
+
+    <!-- ACCOUNTS TAB -->
+    <section id="tab-accounts" class="tab-panel">
+      <div class="split-grid">
+        <div class="card">
+          <h2>Connect Wyze Account</h2>
+          <p class="muted">Generate a free <strong>Key ID</strong> and <strong>API Key</strong> at the <a href="https://developer-api-console.wyze.com" target="_blank" rel="noreferrer">Wyze Developer API Console</a>, then sign in below to auto-discover your Wyze cameras.</p>
+          <div id="wyzeError" class="error-banner hidden"></div>
+          <form id="wyzeForm" class="stack">
+            <label>Account Label (optional)
+              <input type="text" id="wyzeName" placeholder="Home Wyze">
+            </label>
+            <label>Wyze Email
+              <input type="email" id="wyzeEmail" required placeholder="you@example.com">
+            </label>
+            <label>Wyze Password
+              <input type="password" id="wyzePassword" placeholder="••••••••">
+            </label>
+            <div class="row-2">
+              <label>Key ID (API ID)
+                <input type="text" id="wyzeApiId" placeholder="Wyze Developer Key ID (UUID)">
+              </label>
+              <label>API Key
+                <input type="password" id="wyzeApiKey" placeholder="Wyze Developer API Key">
+              </label>
+            </div>
+            <details class="advanced-box">
+              <summary>Advanced: Cloud Proxy / Wyze Bridge Relay / Existing Access Token</summary>
+              <div class="stack" style="margin-top: 10px;">
+                <label>Cloud API Proxy URL (optional)
+                  <input type="text" id="wyzeProxyUrl" placeholder="http://192.168.10.51:8118 or socks5://192.168.10.51:9118">
+                  <small class="muted">Routes Wyze cloud login/discovery through your proxy; local camera P2P streaming stays direct on your LAN.</small>
+                </label>
+                <label>Wyze Bridge Relay URL (optional, for cross-VLAN cameras)
+                  <input type="text" id="wyzeBridgeUrl" placeholder="http://wyze-bridge:5000">
+                  <small class="muted">When set (or via WYZE_BRIDGE_URL), streams route via docker-wyze-bridge RTSP relay instead of direct LAN TUTK discovery.</small>
+                </label>
+                <label>Access Token (optional)
+                  <input type="password" id="wyzeAccessToken" placeholder="Paste Wyze access_token if /api/user/login is rate-limited">
+                </label>
+                <label>Refresh Token (optional)
+                  <input type="password" id="wyzeRefreshToken" placeholder="Optional refresh_token">
+                </label>
+              </div>
+            </details>
+            <label class="checkbox-row">
+              <input type="checkbox" id="wyzeDtls" checked>
+              <span>Enable DTLS local P2P encryption (recommended for Cam v3, v4, OG, Pan v3)</span>
+            </label>
+            <button type="submit" class="btn primary" id="btnConnectWyze">Connect &amp; Discover Cameras</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Connected Accounts</h2>
+          <div id="accountsList" class="stack"></div>
+          <div id="accountsEmpty" class="muted">No accounts connected yet.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS TAB -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card narrow">
+        <h2>Bridge &amp; UniFi Network Settings</h2>
+        <form id="settingsForm" class="stack">
+          <label>Advertise IP (Docker Host LAN IP)
+            <input type="text" id="setAdvertiseIP" required placeholder="192.168.1.50">
+            <small class="muted">UniFi Protect connects to this IP for ONVIF, Snapshots, and RTSP.</small>
+          </label>
+          <div class="row-2">
+            <label>Network Mode
+              <select id="setNetworkMode">
+                <option value="ports">ports (Single IP, unique port per camera)</option>
+                <option value="macvlan">macvlan (Linux only: unique LAN IP per camera)</option>
+              </select>
+            </label>
+            <label>Base ONVIF Port
+              <input type="number" id="setBasePort" min="1024" max="65000" required>
+            </label>
+          </div>
+          <div class="row-2">
+            <label>go2rtc RTSP Port
+              <input type="number" id="setRtspPort" min="554" max="65000" required>
+            </label>
+            <label>Macvlan Parent Interface (Linux)
+              <input type="text" id="setMacvlanParent" placeholder="eth0">
+            </label>
+          </div>
+          <div class="row-2">
+            <label>Default ONVIF Username
+              <input type="text" id="setOnvifUser" required>
+            </label>
+            <label>Default ONVIF Password
+              <input type="text" id="setOnvifPass" required>
+            </label>
+          </div>
+          <button type="submit" class="btn primary">Save &amp; Reconcile Cameras</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- ADD STREAM MODAL -->
+  <div id="modalStream" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Add Custom Stream Camera</h3>
+        <button class="icon-btn" data-close="modalStream">&times;</button>
+      </div>
+      <form id="streamForm" class="stack">
+        <label>Camera Name
+          <input type="text" id="camName" required placeholder="Front Door">
+        </label>
+        <label>Main Stream URL (RTSP / go2rtc source)
+          <input type="text" id="camMainUrl" required placeholder="rtsp://user:pass@192.168.1.80:554/stream1">
+        </label>
+        <label>Sub Stream URL (optional)
+          <input type="text" id="camSubUrl" placeholder="rtsp://user:pass@192.168.1.80:554/stream2">
+        </label>
+        <div class="row-2">
+          <label>Codec Mode
+            <select id="camCodec">
+              <option value="passthrough">Passthrough (lowest CPU)</option>
+              <option value="transcode_h264">Transcode to H.264 + AAC</option>
+            </select>
+          </label>
+          <label>Resolution (WxH)
+            <div class="row-2">
+              <input type="number" id="camWidth" value="1920">
+              <input type="number" id="camHeight" value="1080">
+            </div>
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn secondary" data-close="modalStream">Cancel</button>
+          <button type="submit" class="btn primary">Add Camera</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- EDIT CAMERA MODAL -->
+  <div id="modalEditCam" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Edit Camera</h3>
+        <button class="icon-btn" data-close="modalEditCam">&times;</button>
+      </div>
+      <form id="editCamForm" class="stack">
+        <input type="hidden" id="editCamId">
+        <label>Camera Name
+          <input type="text" id="editCamName" required>
+        </label>
+        <div class="row-2">
+          <label>ONVIF Port (ports mode)
+            <input type="number" id="editCamPort" min="1024" max="65535">
+          </label>
+          <label>Assigned IP (macvlan mode)
+            <input type="text" id="editCamIP" placeholder="192.168.1.210/24">
+          </label>
+        </div>
+        <div class="row-2">
+          <label>Codec Mode
+            <select id="editCamCodec">
+              <option value="passthrough">Passthrough</option>
+              <option value="transcode_h264">Transcode H.264 + AAC</option>
+            </select>
+          </label>
+          <label class="checkbox-row" style="margin-top: 22px;">
+            <input type="checkbox" id="editCamAudio">
+            <span>Advertise Audio Profile</span>
+          </label>
+        </div>
+        <label>Main Stream URL
+          <input type="text" id="editCamMainUrl" required>
+        </label>
+        <label>Sub Stream URL
+          <input type="text" id="editCamSubUrl">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn secondary" data-close="modalEditCam">Cancel</button>
+          <button type="submit" class="btn primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MFA MODAL -->
+  <div id="modalMfa" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Wyze 2FA Verification</h3>
+        <button class="icon-btn" data-close="modalMfa">&times;</button>
+      </div>
+      <form id="mfaForm" class="stack">
+        <input type="hidden" id="mfaAccountId">
+        <p id="mfaPrompt" class="muted"></p>
+        <label>Verification Code
+          <input type="text" id="mfaCode" required placeholder="123456" autocomplete="one-time-code">
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn secondary" data-close="modalMfa">Cancel</button>
+          <button type="submit" class="btn primary">Verify &amp; Sync</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- SELFTEST MODAL -->
+  <div id="modalTest" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>ONVIF UniFi Probe Results</h3>
+        <button class="icon-btn" data-close="modalTest">&times;</button>
+      </div>
+      <div id="testResults" class="stack"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" data-close="modalTest">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

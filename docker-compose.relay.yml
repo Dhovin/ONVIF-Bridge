@@ -1,0 +1,49 @@
+# Two-container deployment adding mrlt8/wyze-bridge as a cross-VLAN TUTK/P2P/Relay
+# backend for onvif-bridge. Useful on Windows/macOS Docker Desktop or when Wyze cameras
+# are isolated on an IoT VLAN that blocks direct go2rtc UDP 32761 discovery.
+services:
+  wyze-bridge:
+    image: docker.io/mrlt8/wyze-bridge:latest
+    container_name: wyze-bridge
+    restart: unless-stopped
+    environment:
+      - WYZE_EMAIL=${WYZE_EMAIL:-}
+      - WYZE_PASSWORD=${WYZE_PASSWORD:-}
+      - API_ID=${WYZE_API_ID:-}
+      - API_KEY=${WYZE_API_KEY:-}
+      - NET_MODE=ANY
+      - WB_AUTH=false
+      - ON_DEMAND=true
+      - SNAPSHOT=RTSP
+      - HTTPS_PROXY=${WYZE_PROXY_URL:-}
+      - NO_PROXY=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,localhost,127.0.0.1,wyze-bridge,onvif-bridge
+    volumes:
+      - wyze_tokens:/tokens
+
+  onvif-bridge:
+    build: .
+    image: onvif-bridge:local
+    container_name: onvif-bridge
+    restart: unless-stopped
+    depends_on:
+      - wyze-bridge
+    ports:
+      - "8081:8080"
+      - "8554:8554"
+      - "8001-8020:8001-8020"
+      - "3702:3702/udp"
+    environment:
+      - DATA_DIR=/data
+      - WEB_PORT=8080
+      - NETWORK_MODE=ports
+      - BASE_ONVIF_PORT=8001
+      - DEFAULT_ONVIF_USER=onvif
+      - DEFAULT_ONVIF_PASS=onvif1234
+      - ADVERTISE_IP=${ADVERTISE_IP:-}
+      - WYZE_BRIDGE_URL=http://wyze-bridge:5000
+    volumes:
+      - onvif_data:/data
+
+volumes:
+  wyze_tokens:
+  onvif_data:

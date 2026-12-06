@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+data/
+*.exe
+*.test
+*.out
+.vscode/
+.idea/

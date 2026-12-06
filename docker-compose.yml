@@ -1,0 +1,29 @@
+services:
+  onvif-bridge:
+    build: .
+    image: onvif-bridge:local
+    container_name: onvif-bridge
+    restart: unless-stopped
+    # On Linux LAN hosts, host networking enables automatic WS-Discovery (UDP 3702)
+    # and direct Wyze local P2P streaming without port forwarding every camera port.
+    # On Windows/macOS Docker Desktop, comment out network_mode and uncomment ports below.
+    network_mode: host
+    # ports:
+    #   - "8080:8080"
+    #   - "8554:8554"
+    #   - "8001-8020:8001-8020"
+    #   - "3702:3702/udp"
+    environment:
+      - DATA_DIR=/data
+      - WEB_PORT=8080
+      - NETWORK_MODE=ports
+      - BASE_ONVIF_PORT=8001
+      - DEFAULT_ONVIF_USER=onvif
+      - DEFAULT_ONVIF_PASS=onvif1234
+      # Set to your Docker host's LAN IP (recommended when using port mappings)
+      - ADVERTISE_IP=${ADVERTISE_IP:-}
+    volumes:
+      - onvif_data:/data
+
+volumes:
+  onvif_data:

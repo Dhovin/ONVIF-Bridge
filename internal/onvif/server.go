@@ -1,0 +1,310 @@
+package onvif
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
+	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
+)
+
+// SnapshotFetcher retrieves a JPEG snapshot for a go2rtc stream name.
+type SnapshotFetcher interface {
+	GetSnapshot(ctx context.Context, streamName string) ([]byte, error)
+}
+
+// VirtualCameraServer serves ONVIF SOAP and HTTP snapshot endpoints for one camera.
+type VirtualCameraServer struct {
+	Camera   config.Camera
+	Settings config.Settings
+	Endpoint netmgr.CameraEndpoint
+	Fetcher  SnapshotFetcher
+	Logger   *slog.Logger
+	NowFunc  func() time.Time
+
+	httpServer *http.Server
+	listener   net.Listener
+}
+
+// NewVirtualCameraServer creates a configured VirtualCameraServer (call Start to listen).
+func NewVirtualCameraServer(
+	cam config.Camera,
+	settings config.Settings,
+	ep netmgr.CameraEndpoint,
+	fetcher SnapshotFetcher,
+	logger *slog.Logger,
+) *VirtualCameraServer {
+	s := &VirtualCameraServer{
+		Camera:   cam,
+		Settings: settings,
+		Endpoint: ep,
+		Fetcher:  fetcher,
+		Logger:   logger,
+		NowFunc:  time.Now,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/onvif/device_service", s.handleSOAP)
+	mux.HandleFunc("/onvif/media_service", s.handleSOAP)
+	mux.HandleFunc("/onvif/event_service", s.handleSOAP)
+	mux.HandleFunc("/onvif/snapshot/", s.handleSnapshot)
+
+	s.httpServer = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return s
+}
+
+// Handler returns the HTTP handler (useful for httptest unit tests).
+func (s *VirtualCameraServer) Handler() http.Handler {
+	return s.httpServer.Handler
+}
+
+// Start binds the TCP listener and serves HTTP requests until Stop is called.
+func (s *VirtualCameraServer) Start() error {
+	addr := net.JoinHostPort(s.Endpoint.BindIP, fmt.Sprintf("%d", s.Endpoint.ONVIFPort))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	s.listener = ln
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && s.Endpoint.ONVIFPort == 0 {
+		s.Endpoint.ONVIFPort = tcpAddr.Port
+	}
+	go func() {
+		if err := s.httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if s.Logger != nil {
+				s.Logger.Warn("ONVIF HTTP server stopped", "camera", s.Camera.Name, "error", err)
+			}
+		}
+	}()
+	return nil
+}
+
+// Stop gracefully shuts down the camera HTTP server.
+func (s *VirtualCameraServer) Stop(ctx context.Context) error {
+	if s.httpServer == nil {
+		return nil
+	}
+	return s.httpServer.Shutdown(ctx)
+}
+
+func (s *VirtualCameraServer) baseURL() string {
+	return fmt.Sprintf("http://%s:%d", s.Endpoint.AdvertiseIP, s.Endpoint.ONVIFPort)
+}
+
+func (s *VirtualCameraServer) now() time.Time {
+	if s.NowFunc != nil {
+		return s.NowFunc()
+	}
+	return time.Now()
+}
+
+func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		WriteSOAPFault(w, http.StatusBadRequest, "ter:InvalidArgVal", "failed to read request body")
+		return
+	}
+
+	action, bodyParams := extractSOAPActionAndParams(r, body)
+	if action == "" {
+		WriteSOAPFault(w, http.StatusBadRequest, "ter:ActionNotSupported", "missing SOAP action")
+		return
+	}
+
+	user, pass := s.Camera.EffectiveCredentials(s.Settings)
+	if !ValidateSOAPAuth(r, body, action, user, pass, s.now().UTC()) {
+		WriteSOAPFault(w, http.StatusUnauthorized, "ter:NotAuthorized", "invalid or missing ONVIF credentials")
+		return
+	}
+
+	respXML, status, ok := s.dispatchSOAP(action, bodyParams)
+	if !ok {
+		WriteSOAPFault(w, http.StatusBadRequest, "ter:ActionNotSupported", "unsupported ONVIF action: "+action)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(respXML))
+}
+
+func (s *VirtualCameraServer) dispatchSOAP(action string, params map[string]string) (string, int, bool) {
+	switch action {
+	case "GetSystemDateAndTime":
+		return BuildGetSystemDateAndTimeResponse(s.now()), http.StatusOK, true
+	case "GetCapabilities":
+		return BuildGetCapabilitiesResponse(s.baseURL()), http.StatusOK, true
+	case "GetServices":
+		return BuildGetServicesResponse(s.baseURL()), http.StatusOK, true
+	case "GetDeviceInformation":
+		return BuildGetDeviceInformationResponse(s.Camera), http.StatusOK, true
+	case "GetNetworkInterfaces":
+		return BuildGetNetworkInterfacesResponse(s.Endpoint), http.StatusOK, true
+	case "GetScopes":
+		return BuildGetScopesResponse(s.Camera, s.Endpoint), http.StatusOK, true
+	case "GetHostname":
+		return BuildGetHostnameResponse(s.Camera), http.StatusOK, true
+	case "GetDNS":
+		return BuildGetDNSResponse(), http.StatusOK, true
+	case "GetNetworkProtocols":
+		return BuildGetNetworkProtocolsResponse(s.Endpoint), http.StatusOK, true
+	case "GetDiscoveryMode":
+		return BuildGetDiscoveryModeResponse(), http.StatusOK, true
+	case "GetProfiles":
+		return BuildGetProfilesResponse(s.Camera), http.StatusOK, true
+	case "GetProfile":
+		token := params["ProfileToken"]
+		if xmlOut, found := BuildGetProfileResponse(s.Camera, token); found {
+			return xmlOut, http.StatusOK, true
+		}
+		return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
+	case "GetVideoSources":
+		return BuildGetVideoSourcesResponse(s.Camera), http.StatusOK, true
+	case "GetVideoSourceConfigurations":
+		return BuildGetVideoSourceConfigurationsResponse(s.Camera), http.StatusOK, true
+	case "GetVideoEncoderConfigurations":
+		return BuildGetVideoEncoderConfigurationsResponse(s.Camera), http.StatusOK, true
+	case "GetVideoEncoderConfigurationOptions":
+		return BuildGetVideoEncoderConfigurationOptionsResponse(s.Camera), http.StatusOK, true
+	case "GetAudioSources":
+		return BuildGetAudioSourcesResponse(s.Camera), http.StatusOK, true
+	case "GetAudioEncoderConfigurations":
+		return BuildGetAudioEncoderConfigurationsResponse(s.Camera), http.StatusOK, true
+	case "GetStreamUri":
+		token := params["ProfileToken"]
+		if token == "profile_2" && s.Camera.SubStreamURL == "" {
+			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
+		}
+		streamSuffix := "_main"
+		if token == "profile_2" {
+			streamSuffix = "_sub"
+		}
+		rtspURI := fmt.Sprintf("rtsp://%s:%d/%s%s", s.Endpoint.RTSPHost, s.Endpoint.RTSPPort, s.Camera.Slug, streamSuffix)
+		return BuildGetStreamUriResponse(rtspURI), http.StatusOK, true
+	case "GetSnapshotUri":
+		token := params["ProfileToken"]
+		if token == "" {
+			token = "profile_1"
+		}
+		if token == "profile_2" && s.Camera.SubStreamURL == "" {
+			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
+		}
+		snapURI := fmt.Sprintf("%s/onvif/snapshot/%s", s.baseURL(), token)
+		return BuildGetSnapshotUriResponse(snapURI), http.StatusOK, true
+	case "GetEventProperties":
+		return BuildGetEventPropertiesResponse(), http.StatusOK, true
+	default:
+		return "", http.StatusBadRequest, false
+	}
+}
+
+func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	user, pass := s.Camera.EffectiveCredentials(s.Settings)
+	if !ValidateHTTPAuth(r, user, pass) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="ONVIF Snapshot"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if s.Fetcher == nil {
+		http.Error(w, "snapshot fetcher unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	profile := strings.TrimPrefix(r.URL.Path, "/onvif/snapshot/")
+	streamName := s.Camera.Slug + "_main"
+	if profile == "profile_2" && s.Camera.SubStreamURL != "" {
+		streamName = s.Camera.Slug + "_sub"
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	jpegBytes, err := s.Fetcher.GetSnapshot(ctx, streamName)
+	if err != nil {
+		http.Error(w, "snapshot unavailable: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(jpegBytes)
+}
+
+func extractSOAPActionAndParams(r *http.Request, body []byte) (string, map[string]string) {
+	params := make(map[string]string)
+	var bodyAction string
+
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	depth := 0
+	inBody := false
+	bodyDepth := 0
+
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if el.Name.Local == "Body" {
+				inBody = true
+				bodyDepth = depth
+				continue
+			}
+			if inBody && depth == bodyDepth+1 {
+				bodyAction = el.Name.Local
+			} else if inBody && depth == bodyDepth+2 && bodyAction != "" {
+				var val string
+				if err := dec.DecodeElement(&val, &el); err == nil {
+					params[el.Name.Local] = strings.TrimSpace(val)
+					depth--
+				}
+			}
+		case xml.EndElement:
+			if inBody && el.Name.Local == "Body" && depth == bodyDepth {
+				inBody = false
+			}
+			depth--
+		}
+	}
+
+	if bodyAction != "" {
+		return bodyAction, params
+	}
+
+	// Fallback to HTTP headers if Body element wasn't parsed.
+	if sa := strings.Trim(r.Header.Get("SOAPAction"), "\" "); sa != "" {
+		parts := strings.Split(sa, "/")
+		return parts[len(parts)-1], params
+	}
+	if ct := r.Header.Get("Content-Type"); strings.Contains(ct, "action=") {
+		for _, seg := range strings.Split(ct, ";") {
+			seg = strings.TrimSpace(seg)
+			if strings.HasPrefix(seg, "action=") {
+				v := strings.Trim(strings.TrimPrefix(seg, "action="), "\" ")
+				parts := strings.Split(v, "/")
+				return parts[len(parts)-1], params
+			}
+		}
+	}
+
+	return "", params
+}

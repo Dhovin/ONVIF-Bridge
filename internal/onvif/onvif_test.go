@@ -1,0 +1,191 @@
+package onvif
+
+import (
+	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
+	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
+)
+
+type fakeSnapshotFetcher struct{}
+
+func (f fakeSnapshotFetcher) GetSnapshot(_ context.Context, _ string) ([]byte, error) {
+	// Minimal valid JPEG SOI + payload > 100 bytes for test validation.
+	buf := make([]byte, 256)
+	buf[0] = 0xff
+	buf[1] = 0xd8
+	buf[2] = 0xff
+	buf[3] = 0xe0
+	return buf, nil
+}
+
+func testCamera(id, slug, mac string, port int) config.Camera {
+	return config.Camera{
+		ID:              id,
+		Slug:            slug,
+		Provider:        "wyze",
+		Name:            "Test Cam " + slug,
+		Manufacturer:    "Wyze",
+		Model:           "HL_CAM4",
+		FirmwareVersion: "4.52.8.100",
+		SerialNumber:    "2CAA8E112233",
+		UUID:            "11111111-1111-1111-1111-11111111111" + id,
+		VirtualMAC:      mac,
+		ONVIFPort:       port,
+		MainStreamURL:   "wyze://192.168.1.10?uid=U1",
+		SubStreamURL:    "wyze://192.168.1.10?uid=U1&subtype=sd",
+		Width:           1920,
+		Height:          1080,
+		SubWidth:        640,
+		SubHeight:       360,
+		FPS:             20,
+		AudioEnabled:    true,
+		Enabled:         true,
+	}
+}
+
+func testSettings() config.Settings {
+	return config.Settings{
+		AdvertiseIP:      "192.168.1.50",
+		NetworkMode:      config.NetworkModePorts,
+		BaseONVIFPort:    8001,
+		Go2RTCRTSPPort:   8554,
+		DefaultONVIFUser: "onvif",
+		DefaultONVIFPass: "secretpass",
+	}
+}
+
+func TestWSSecurityValidation(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	nonce := base64.StdEncoding.EncodeToString([]byte("random-nonce-123"))
+	created := now.Format(time.RFC3339)
+	digest, err := ComputePasswordDigest(nonce, created, "secretpass")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeEnv := func(user, pass, ts string) []byte {
+		return []byte(`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+			<s:Header>
+				<wsse:Security xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+				               xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+					<wsse:UsernameToken>
+						<wsse:Username>` + user + `</wsse:Username>
+						<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">` + pass + `</wsse:Password>
+						<wsse:Nonce>` + nonce + `</wsse:Nonce>
+						<wsu:Created>` + ts + `</wsu:Created>
+					</wsse:UsernameToken>
+				</wsse:Security>
+			</s:Header>
+			<s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body>
+		</s:Envelope>`)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/onvif/device_service", nil)
+
+	if !ValidateSOAPAuth(req, makeEnv("onvif", digest, created), "GetDeviceInformation", "onvif", "secretpass", now) {
+		t.Fatalf("expected valid PasswordDigest to pass")
+	}
+	if ValidateSOAPAuth(req, makeEnv("onvif", "wrong-digest", created), "GetDeviceInformation", "onvif", "secretpass", now) {
+		t.Fatalf("expected invalid PasswordDigest to fail")
+	}
+	if ValidateSOAPAuth(req, makeEnv("wronguser", digest, created), "GetDeviceInformation", "onvif", "secretpass", now) {
+		t.Fatalf("expected wrong username to fail")
+	}
+	expired := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	expDigest, _ := ComputePasswordDigest(nonce, expired, "secretpass")
+	if ValidateSOAPAuth(req, makeEnv("onvif", expDigest, expired), "GetDeviceInformation", "onvif", "secretpass", now) {
+		t.Fatalf("expected expired WS-Security timestamp to fail")
+	}
+	if !ValidateSOAPAuth(req, []byte(`<s:Envelope><s:Body><GetSystemDateAndTime/></s:Body></s:Envelope>`), "GetSystemDateAndTime", "onvif", "secretpass", now) {
+		t.Fatalf("expected GetSystemDateAndTime to be allowed without auth")
+	}
+}
+
+func TestVirtualCameraSOAPHandshakeAndDistinctMACs(t *testing.T) {
+	settings := testSettings()
+	cam1 := testCamera("1", "front", "02:aa:bb:cc:dd:01", 8001)
+	cam2 := testCamera("2", "back", "02:aa:bb:cc:dd:02", 8002)
+
+	ep1 := netmgr.CameraEndpoint{BindIP: "127.0.0.1", AdvertiseIP: "127.0.0.1", ONVIFPort: 0, RTSPHost: "127.0.0.1", RTSPPort: 8554, VirtualMAC: cam1.VirtualMAC}
+	srv1 := NewVirtualCameraServer(cam1, settings, ep1, fakeSnapshotFetcher{}, nil)
+	if err := srv1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv1.Stop(context.Background())
+
+	srv1.Endpoint.AdvertiseIP = "127.0.0.1"
+	deviceURL := srv1.baseURL() + "/onvif/device_service"
+
+	res := RunSelfTest(context.Background(), deviceURL, "onvif", "secretpass")
+	if !res.Passed {
+		t.Fatalf("RunSelfTest failed: %+v", res)
+	}
+	if res.MACAddress != cam1.VirtualMAC {
+		t.Fatalf("expected MAC %s, got %s", cam1.VirtualMAC, res.MACAddress)
+	}
+	if !strings.Contains(res.StreamURI, "rtsp://127.0.0.1:8554/front_main") {
+		t.Fatalf("unexpected StreamURI: %s", res.StreamURI)
+	}
+
+	// Verify unknown profile returns ter:NoProfile fault instead of 500
+	badProf, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetProfile xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_99</trt:ProfileToken></trt:GetProfile>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != http.StatusBadRequest || !strings.Contains(string(badProf), "ter:NoProfile") {
+		t.Fatalf("expected ter:NoProfile fault, got status=%d body=%s", status, string(badProf))
+	}
+
+	// Verify second virtual camera returns distinct MAC
+	ep2 := netmgr.CameraEndpoint{BindIP: "127.0.0.1", AdvertiseIP: "127.0.0.1", ONVIFPort: 0, RTSPHost: "127.0.0.1", RTSPPort: 8554, VirtualMAC: cam2.VirtualMAC}
+	srv2 := NewVirtualCameraServer(cam2, settings, ep2, fakeSnapshotFetcher{}, nil)
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Stop(context.Background())
+	srv2.Endpoint.AdvertiseIP = "127.0.0.1"
+
+	res2 := RunSelfTest(context.Background(), srv2.baseURL()+"/onvif/device_service", "onvif", "secretpass")
+	if !res2.Passed || res2.MACAddress != cam2.VirtualMAC || res2.MACAddress == res.MACAddress {
+		t.Fatalf("expected distinct second camera MAC, got %s vs %s", res2.MACAddress, res.MACAddress)
+	}
+}
+
+func TestWSDiscoveryProbeParsingAndMatch(t *testing.T) {
+	probe := []byte(`<?xml version="1.0" encoding="utf-8"?>
+<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+            xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+            xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+  <e:Header>
+    <w:MessageID>uuid:12345678-1234-1234-1234-1234567890ab</w:MessageID>
+    <w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>
+    <w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>
+  </e:Header>
+  <e:Body>
+    <d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe>
+  </e:Body>
+</e:Envelope>`)
+
+	msgID, types, isProbe := ParseProbeXML(probe)
+	if !isProbe || msgID != "uuid:12345678-1234-1234-1234-1234567890ab" || !strings.Contains(types, "NetworkVideoTransmitter") {
+		t.Fatalf("unexpected Probe parse result: isProbe=%v msgID=%q types=%q", isProbe, msgID, types)
+	}
+
+	cam := testCamera("1", "porch", "02:11:22:33:44:55", 8001)
+	ep := netmgr.CameraEndpoint{AdvertiseIP: "192.168.1.50", ONVIFPort: 8001, VirtualMAC: cam.VirtualMAC}
+	matchXML := BuildProbeMatchesXML(msgID, cam, ep)
+	if !strings.Contains(matchXML, "urn:uuid:"+cam.UUID) ||
+		!strings.Contains(matchXML, "http://192.168.1.50:8001/onvif/device_service") ||
+		!strings.Contains(matchXML, "<a:RelatesTo>"+msgID+"</a:RelatesTo>") {
+		t.Fatalf("ProbeMatches missing expected fields:\n%s", matchXML)
+	}
+}
