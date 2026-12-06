@@ -22,7 +22,7 @@ services:
 
   onvif-bridge:
     build: .
-    image: onvif-bridge:local
+    image: ghcr.io/dhovin/onvif-bridge:latest
     container_name: onvif-bridge
     restart: unless-stopped
     depends_on:
