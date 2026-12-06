@@ -58,3 +58,91 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
    - **Username / Password**: `onvif` / `onvif1234` (or your configured credentials)
 
 > **Note:** UniFi Protect provides live view, continuous recording, and audio (Protect 7.1+) for third-party ONVIF cameras. Native smart AI detections require a Ubiquiti AI Port.
+
+## Unraid Setup
+
+### Prerequisite: GHCR Package Visibility
+On GitHub, open your **ONVIF-Bridge** repository → **Packages** → `onvif-bridge` → **Package settings** and set visibility to **Public** (or run `docker login ghcr.io` on Unraid with a GitHub PAT that has `read:packages`).
+
+### Option A: Unraid Docker GUI (Single Container)
+Best when Unraid and your Wyze cameras can reach each other directly on the same subnet/VLAN (or when firewall rules permit UDP `3702` / `32761` and ephemeral UDP P2P replies).
+
+1. Open **Docker → Add Container** (toggle **Advanced View** in the top-right).
+2. Fill in the container settings:
+   - **Name:** `onvif-bridge`
+   - **Repository:** `ghcr.io/dhovin/onvif-bridge:latest`
+   - **Network Type:** `Host` *(recommended for automatic UniFi WS-Discovery; or `Custom: br0` with a dedicated static LAN IP)*
+   - **WebUI:** `http://[IP]:[PORT:8080]/` *(update `8080` if you change `WEB_PORT`)*
+3. Add a **Path** mapping:
+   - **Container Path:** `/data`
+   - **Host Path:** `/mnt/user/appdata/onvif-bridge`
+4. Add **Variables** (as needed):
+   - `ADVERTISE_IP`: Your Unraid server IP (or the `Custom: br0` static IP if using `br0`)
+   - `WEB_PORT`: `8080` *(change to e.g. `8081` in `Host` mode if `8080` is already used by another container)*
+   - `NETWORK_MODE`: `ports`
+   - `BASE_ONVIF_PORT`: `8001`
+   - `DEFAULT_ONVIF_USER`: `onvif`
+   - `DEFAULT_ONVIF_PASS`: `onvif1234`
+   - *(Optional)* `WYZE_PROXY_URL`: e.g., `http://192.168.10.51:8118`
+5. Click **Apply**.
+
+### Option B: Unraid Compose Manager (With `wyze-bridge` Cross-VLAN Relay)
+Recommended if your Wyze cameras live on an isolated IoT VLAN (or use Cam v4 KVS WebRTC) and direct LAN P2P times out. Install the **Docker Compose Manager** plugin from Community Applications, create a new stack, and paste:
+
+```yaml
+services:
+  wyze-bridge:
+    image: docker.io/mrlt8/wyze-bridge:latest
+    container_name: wyze-bridge
+    restart: unless-stopped
+    environment:
+      - WYZE_EMAIL=you@example.com
+      - WYZE_PASSWORD=your-wyze-password
+      - API_ID=your-wyze-key-id
+      - API_KEY=your-wyze-api-key
+      - NET_MODE=ANY
+      - WB_AUTH=false
+      - ON_DEMAND=true
+      - SNAPSHOT=RTSP
+      # Optional proxy for Wyze cloud login only:
+      # - HTTPS_PROXY=http://192.168.10.51:8118
+      # - NO_PROXY=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,localhost,127.0.0.1,wyze-bridge,onvif-bridge
+    volumes:
+      - /mnt/user/appdata/wyze-bridge/tokens:/tokens
+
+  onvif-bridge:
+    image: ghcr.io/dhovin/onvif-bridge:latest
+    container_name: onvif-bridge
+    restart: unless-stopped
+    depends_on:
+      - wyze-bridge
+    ports:
+      - "8081:8080"
+      - "8554:8554"
+      - "8001-8020:8001-8020"
+      - "3702:3702/udp"
+    environment:
+      - DATA_DIR=/data
+      - WEB_PORT=8080
+      - NETWORK_MODE=ports
+      - BASE_ONVIF_PORT=8001
+      - DEFAULT_ONVIF_USER=onvif
+      - DEFAULT_ONVIF_PASS=onvif1234
+      - ADVERTISE_IP=192.168.1.50 # Set to your Unraid server's LAN IP
+      - WYZE_BRIDGE_URL=http://wyze-bridge:5000
+    volumes:
+      - /mnt/user/appdata/onvif-bridge:/data
+```
+
+### Option C: Unique LAN IP Per Camera (`macvlan` Mode on Unraid)
+If you want each virtual ONVIF camera to appear on your LAN with its own dedicated IP + virtual MAC (so UniFi Protect auto-discovers every camera on port `8000`/`554` without port numbers):
+
+1. In **Docker → Add Container** (Advanced View), set:
+   - **Network Type:** `Host`
+   - **Extra Parameters:** `--cap-add=NET_ADMIN`
+2. Set environment variables:
+   - `NETWORK_MODE`: `macvlan`
+   - `MACVLAN_PARENT`: `br0` *(or your Unraid VLAN bridge, e.g. `br0.20` — check `ip link` in the Unraid terminal)*
+3. In the ONVIF Bridge Web UI, click **Edit** on each camera, enter a free static LAN IP/CIDR (e.g. `192.168.1.210/24`) in **Assigned IP**, and click **Save Changes**.
+
+> **Unraid Note:** Unraid does not allow host-to-`macvlan` traffic unless **Host access to custom networks** is enabled under **Settings → Docker** (with Docker stopped), which only affects Unraid itself—your UniFi Protect console/NVR on the LAN can reach `macvlan` camera IPs normally.
