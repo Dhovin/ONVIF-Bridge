@@ -41,7 +41,7 @@ func main() {
 	}
 
 	reg := provider.NewRegistry()
-	reg.Register(wyze.NewProvider())
+	reg.Register(wyze.NewProviderWithPort(boot.WebPort))
 	reg.Register(rtsp.NewProvider())
 
 	netMgr := netmgr.NewManager(logger)

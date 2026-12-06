@@ -175,7 +175,15 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 			imgResp.Body.Close()
 			if imgResp.StatusCode != http.StatusOK || len(imgBytes) < 100 {
 				step.Passed = false
-				step.Detail = fmt.Sprintf("snapshot HTTP %d (%d bytes)", imgResp.StatusCode, len(imgBytes))
+				msg := strings.TrimSpace(string(imgBytes))
+				if len(msg) > 180 {
+					msg = msg[:180] + "..."
+				}
+				if msg != "" && imgResp.StatusCode != http.StatusOK {
+					step.Detail = fmt.Sprintf("snapshot HTTP %d: %s", imgResp.StatusCode, msg)
+				} else {
+					step.Detail = fmt.Sprintf("snapshot HTTP %d (%d bytes)", imgResp.StatusCode, len(imgBytes))
+				}
 				res.Passed = false
 			} else {
 				step.Passed = true

@@ -18,6 +18,7 @@ import (
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/rtsp"
+	"github.com/onvif-bridge/onvif-bridge/internal/provider/wyze"
 	"github.com/onvif-bridge/onvif-bridge/internal/store"
 )
 
@@ -66,6 +67,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/accounts/{id}/mfa", s.handleAccountMFA)
 	s.mux.HandleFunc("POST /api/accounts/{id}/sync", s.handleAccountSync)
 	s.mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
+	s.mux.HandleFunc("GET /api/wyze/signaling/{mac}", s.handleWyzeSignaling)
 
 	s.mux.HandleFunc("GET /api/cameras", s.handleListCameras)
 	s.mux.HandleFunc("POST /api/cameras", s.handleCreateCamera)
@@ -379,6 +381,79 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.onvifMgr.Reconcile(r.Context())
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+type kvsSignaler interface {
+	GetKVSSignaling(ctx context.Context, creds, tokens map[string]string, mac string) (*wyze.KVSSignalingResponse, bool, error)
+}
+
+func normalizeMAC(s string) string {
+	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), ":", ""))
+}
+
+func (s *Server) handleWyzeSignaling(w http.ResponseWriter, r *http.Request) {
+	mac := normalizeMAC(r.PathValue("mac"))
+	if mac == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"result": "camera MAC is required"})
+		return
+	}
+
+	prov, err := s.providers.Get("wyze")
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"result": err.Error(), "cam": mac})
+		return
+	}
+	signaler, ok := prov.(kvsSignaler)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"result": "wyze provider does not support KVS signaling", "cam": mac})
+		return
+	}
+
+	var acc config.Account
+	foundAcc := false
+	for _, cam := range s.store.ListCameras() {
+		if cam.Provider != "wyze" || cam.AccountID == "" {
+			continue
+		}
+		if normalizeMAC(cam.ProviderDeviceID) == mac || normalizeMAC(cam.SerialNumber) == mac {
+			if candidate, getErr := s.store.GetAccount(cam.AccountID); getErr == nil {
+				acc = candidate
+				foundAcc = true
+				break
+			}
+		}
+	}
+	if !foundAcc {
+		for _, candidate := range s.store.ListAccounts() {
+			if candidate.Provider == "wyze" {
+				acc = candidate
+				foundAcc = true
+				break
+			}
+		}
+	}
+	if !foundAcc {
+		writeJSON(w, http.StatusNotFound, map[string]string{"result": "wyze account not found", "cam": mac})
+		return
+	}
+
+	sig, tokensUpdated, err := signaler.GetKVSSignaling(r.Context(), acc.Credentials, acc.Tokens, mac)
+	if tokensUpdated {
+		if _, saveErr := s.store.UpsertAccount(acc); saveErr != nil {
+			s.logger.Warn("failed to persist refreshed wyze tokens", "account_id", acc.ID, "error", saveErr)
+		}
+	}
+	if err != nil {
+		s.logger.Warn("wyze KVS signaling failed", "mac", mac, "error", err)
+		status := http.StatusBadGateway
+		if errors.Is(err, wyze.ErrKVSNotSupported) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"result": err.Error(), "cam": mac})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, sig)
 }
 
 type cameraResponse struct {

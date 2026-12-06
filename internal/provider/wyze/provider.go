@@ -13,17 +13,39 @@ import (
 
 // Provider implements provider.Provider for Wyze cameras.
 type Provider struct {
-	client *Client
+	client       *Client
+	localWebPort int
 }
 
-// NewProvider returns a Wyze provider using the default Wyze API client.
+// NewProvider returns a Wyze provider using the default Wyze API client and web port 8080.
 func NewProvider() *Provider {
-	return &Provider{client: NewClient()}
+	return NewProviderWithPort(8080)
+}
+
+// NewProviderWithPort returns a Wyze provider configured with the local Web UI/API port for built-in KVS signaling.
+func NewProviderWithPort(webPort int) *Provider {
+	if webPort <= 0 {
+		webPort = 8080
+	}
+	return &Provider{
+		client:       NewClient(),
+		localWebPort: webPort,
+	}
 }
 
 // NewProviderWithClient returns a Wyze provider backed by a custom Client (useful for testing).
 func NewProviderWithClient(c *Client) *Provider {
-	return &Provider{client: c}
+	return &Provider{
+		client:       c,
+		localWebPort: 8080,
+	}
+}
+
+// SetLocalWebPort overrides the local HTTP port used for built-in KVS WebRTC signaling URLs.
+func (p *Provider) SetLocalWebPort(port int) {
+	if port > 0 {
+		p.localWebPort = port
+	}
 }
 
 func (p *Provider) Type() string        { return "wyze" }
@@ -47,6 +69,37 @@ func effectiveBridgeURL(creds map[string]string) string {
 		return b
 	}
 	return StripWhitespace(os.Getenv("WYZE_BRIDGE_URL"))
+}
+
+func effectiveStreamMode(creds map[string]string) string {
+	mode := strings.ToLower(StripWhitespace(creds["stream_mode"]))
+	if mode == "" {
+		mode = strings.ToLower(StripWhitespace(os.Getenv("WYZE_STREAM_MODE")))
+	}
+	if mode == "p2p" {
+		return "p2p"
+	}
+	return "kvs"
+}
+
+// SupportsKVSWebRTC reports whether the Wyze camera model supports AWS KVS WebRTC signaling.
+func SupportsKVSWebRTC(productModel string) bool {
+	switch strings.ToUpper(strings.TrimSpace(productModel)) {
+	case "WYZEC1", "HL_PANP", "WVOD1", "HL_WCO2", "AN_RSCW", "WYZEDB3", "HL_DB2", "GW_BE1", "AN_RDB1":
+		return false
+	default:
+		return true
+	}
+}
+
+// Is2KModel reports whether the Wyze camera model streams 2560x1440 video.
+func Is2KModel(productModel string) bool {
+	switch strings.ToUpper(strings.TrimSpace(productModel)) {
+	case "HL_CAM4", "HL_CAM3P", "HL_PANP", "HL_DB2", "HL_CFL2":
+		return true
+	default:
+		return false
+	}
 }
 
 // Authenticate logs into the Wyze account and returns tokens or an MFA challenge.
@@ -193,6 +246,12 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 
 		var mainURL, subURL, backend string
 		width, height := 1920, 1080
+		streamMode := effectiveStreamMode(creds)
+		port := p.localWebPort
+		if port <= 0 {
+			port = 8080
+		}
+
 		if bridgeURL != "" && bridgeHost != "" {
 			normMAC := strings.ToUpper(strings.ReplaceAll(d.MAC, ":", ""))
 			uriSlug := SlugifyWyzeBridge(name)
@@ -208,14 +267,22 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 				mainURL = fmt.Sprintf("rtsp://%s:8554/%s", bridgeHost, uriSlug)
 			}
 			subURL = ""
-			if (hasBC && bc.Is2K) || d.ProductModel == "HL_CAM4" {
+			if (hasBC && bc.Is2K) || Is2KModel(d.ProductModel) {
+				width, height = 2560, 1440
+			}
+		} else if streamMode != "p2p" && SupportsKVSWebRTC(d.ProductModel) {
+			cleanMAC := strings.ToUpper(strings.ReplaceAll(StripWhitespace(d.MAC), ":", ""))
+			backend = "native-kvs"
+			mainURL = fmt.Sprintf("webrtc:http://127.0.0.1:%d/api/wyze/signaling/%s?kvs#format=wyze", port, cleanMAC)
+			subURL = ""
+			if Is2KModel(d.ProductModel) {
 				width, height = 2560, 1440
 			}
 		} else {
 			backend = "go2rtc-p2p"
 			mainURL = buildWyzeStreamURL(d, dtls, "hd")
 			subURL = buildWyzeStreamURL(d, dtls, "sd")
-			if d.ProductModel == "HL_CAM4" {
+			if Is2KModel(d.ProductModel) {
 				width, height = 2560, 1440
 			}
 		}
@@ -242,6 +309,48 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 		})
 	}
 	return out, nil
+}
+
+// GetKVSSignaling fetches AWS KVS WebRTC signaling data for mac, automatically refreshing
+// expired Wyze tokens via refresh_token or silent re-authentication when possible.
+func (p *Provider) GetKVSSignaling(ctx context.Context, creds, tokens map[string]string, mac string) (*KVSSignalingResponse, bool, error) {
+	client, err := p.client.WithProxy(effectiveProxy(creds))
+	if err != nil {
+		return nil, false, err
+	}
+
+	sig, err := client.GetKVSSignaling(ctx, tokens["access_token"], mac)
+	tokensUpdated := false
+	if errors.Is(err, ErrTokenExpired) {
+		if ref := StripWhitespace(tokens["refresh_token"]); ref != "" {
+			if refRes, refErr := client.Refresh(ctx, ref, StripWhitespace(creds["api_id"]), StripWhitespace(creds["api_key"])); refErr == nil && refRes.AccessToken != "" {
+				tokens["access_token"] = refRes.AccessToken
+				if refRes.RefreshToken != "" {
+					tokens["refresh_token"] = refRes.RefreshToken
+				}
+				tokensUpdated = true
+				sig, err = client.GetKVSSignaling(ctx, tokens["access_token"], mac)
+			}
+		}
+	}
+	if errors.Is(err, ErrTokenExpired) {
+		newTokens, challenge, authErr := p.Authenticate(ctx, creds, "")
+		if authErr != nil {
+			return nil, tokensUpdated, fmt.Errorf("wyze re-authentication failed: %w", authErr)
+		}
+		if challenge != nil {
+			return nil, tokensUpdated, fmt.Errorf("wyze token expired and requires MFA re-verification")
+		}
+		for k, v := range newTokens {
+			tokens[k] = v
+		}
+		tokensUpdated = true
+		sig, err = client.GetKVSSignaling(ctx, tokens["access_token"], mac)
+	}
+	if err != nil {
+		return nil, tokensUpdated, err
+	}
+	return sig, tokensUpdated, nil
 }
 
 func buildWyzeStreamURL(d Device, dtls bool, subtype string) string {

@@ -4,7 +4,7 @@ Single-container **Go + embedded `go2rtc`** gateway that connects to **Wyze** ac
 
 ## Features
 
-- **Wyze Account Auto-Discovery**: Authenticate with Wyze Email/Password + Wyze Developer API keys (including 2FA TOTP/SMS support, optional cloud API proxy, and cross-VLAN `wyze-bridge` KVS WebRTC relay) to automatically discover cameras and expose them as ONVIF + RTSP streams.
+- **Wyze Account Auto-Discovery**: Authenticate with Wyze Email/Password + Wyze Developer API keys (including 2FA TOTP/SMS support, built-in native AWS KVS WebRTC signaling for single-container cross-VLAN streaming, optional cloud API proxy, and optional external `wyze-bridge` relay) to automatically discover cameras and expose them as ONVIF + RTSP streams.
 - **UniFi Protect ONVIF Compatibility**:
   - Unique deterministic **UUID** and **Virtual MAC (`02:xx:...`)** per camera (preserved across restarts and IP changes).
   - Full Profile S/T SOAP 1.2 endpoints (`GetSystemDateAndTime`, `GetCapabilities`, `GetServices`, `GetDeviceInformation`, `GetNetworkInterfaces`, `GetProfiles`, `GetStreamUri`, `GetSnapshotUri`).
@@ -46,7 +46,8 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
 
 1. Create a free API key pair at the [Wyze Developer API Console](https://developer-api-console.wyze.com) (`Key ID` and `API Key`).
 2. In the ONVIF Bridge Web UI, go to **Accounts → Connect Wyze Account**, enter your Wyze email, password, `Key ID`, and `API Key`, and complete 2FA if prompted.
-   - Expand **Advanced** if you want to route Wyze cloud auth/discovery through an HTTP/SOCKS5 proxy (`WYZE_PROXY_URL`), specify a `wyze-bridge` relay URL (`WYZE_BRIDGE_URL`), or paste an existing `access_token`.
+   - **Native KVS WebRTC** is selected by default so supported cameras (Cam v2/v3/v4, OG, Pan v2/v3, Floodlight v2/Pro) stream in a single container even across isolated VLANs without needing `wyze-bridge` or UDP `32761` LAN discovery. *(Existing accounts should click **Sync** in the **Accounts** tab after updating to switch to native KVS WebRTC.)*
+   - Expand **Advanced** if you want to route Wyze cloud auth/discovery through an HTTP/SOCKS5 proxy (`WYZE_PROXY_URL`), specify an external `wyze-bridge` relay URL (`WYZE_BRIDGE_URL`), or paste an existing `access_token`.
 3. Your Wyze cameras will appear automatically under **Cameras**. Click **Test ONVIF** to verify SOAP, WS-Security, RTSP, and JPEG snapshot delivery.
 
 ## Adding Cameras to UniFi Protect
@@ -64,8 +65,8 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
 ### Prerequisite: GHCR Package Visibility
 On GitHub, open your **ONVIF-Bridge** repository → **Packages** → `onvif-bridge` → **Package settings** and set visibility to **Public** (or run `docker login ghcr.io` on Unraid with a GitHub PAT that has `read:packages`).
 
-### Option A: Unraid Docker GUI (Single Container)
-Best when Unraid and your Wyze cameras can reach each other directly on the same subnet/VLAN (or when firewall rules permit UDP `3702` / `32761` and ephemeral UDP P2P replies).
+### Option A: Unraid Docker GUI (Single Container — Recommended)
+Works for both same-LAN cameras and cross-VLAN IoT cameras out of the box via built-in native KVS WebRTC signaling (no `wyze-bridge` sidecar needed). After updating an existing container, open the Web UI **Accounts** tab and click **Sync** on your Wyze account so cameras switch to native KVS WebRTC.
 
 1. Open **Docker → Add Container** (toggle **Advanced View** in the top-right).
 2. Fill in the container settings:

@@ -3,6 +3,7 @@ package wyze
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,10 +104,11 @@ func TestLoginAndDiscoverMock(t *testing.T) {
 	prov := NewProviderWithClient(client)
 
 	creds := map[string]string{
-		"email":    "user@example.com",
-		"password": "my-pass",
-		"api_id":   testUUID,
-		"api_key":  testAPIKey,
+		"email":       "user@example.com",
+		"password":    "my-pass",
+		"api_id":      testUUID,
+		"api_key":     testAPIKey,
+		"stream_mode": "p2p",
 	}
 
 	// Step 1: Expect MFA challenge
@@ -364,5 +366,212 @@ func TestSanitizeAndValidateLoginInputs(t *testing.T) {
 	t.Setenv("wyze_proxy_url", " http://192.168.10.51:8118 ")
 	if got := effectiveProxy(map[string]string{}); got != "http://192.168.10.51:8118" {
 		t.Fatalf("expected lowercase wyze_proxy_url fallback, got %q", got)
+	}
+}
+
+func TestGetKVSSignaling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/signaling/device/80482C28CE69":
+			if r.URL.RawQuery != "use_trickle=true" {
+				t.Fatalf("expected use_trickle=true, got %q", r.URL.RawQuery)
+			}
+			if r.Header.Get("Authorization") != "Bearer valid-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Appversion") != wyzeKVSAppVersion || r.Header.Get("Env") != "prod" || !strings.Contains(r.Header.Get("User-Agent"), "Wyze/") {
+				t.Fatalf("missing expected KVS headers: %+v", r.Header)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"results": map[string]any{
+					// %2B must become '+' (not space) and %3A must become ':'
+					"signalingUrl": "wss%3A//example.kinesisvideo.us-west-2.amazonaws.com%2F%3FX-Amz-Signature%3Dabc%2Bdef%3D",
+					"servers": []map[string]any{
+						{
+							"url":        "turn:1.2.3.4:3478?transport=udp",
+							"username":   "u1",
+							"credential": "p1",
+						},
+					},
+				},
+			})
+		case "/signaling/device/DEADBEEF0001":
+			w.WriteHeader(http.StatusNotFound)
+		case "/signaling/device/EXPIRED00001":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "2001", "msg": "token expired"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.WebRTCBaseURL = srv.URL
+
+	sig, err := client.GetKVSSignaling(context.Background(), "valid-tok", "80:48:2c:28:ce:69")
+	if err != nil {
+		t.Fatalf("GetKVSSignaling failed: %v", err)
+	}
+	if sig.Result != "ok" || sig.ClientID != wyzePhoneID || sig.Cam != "80482C28CE69" {
+		t.Fatalf("unexpected signaling envelope: %+v", sig)
+	}
+	wantURL := "wss://example.kinesisvideo.us-west-2.amazonaws.com/?X-Amz-Signature=abc+def="
+	if sig.SignalingURL != wantURL {
+		t.Fatalf("signalingUrl = %q, want %q", sig.SignalingURL, wantURL)
+	}
+	if len(sig.Servers) != 1 || sig.Servers[0]["urls"] != "turn:1.2.3.4:3478?transport=udp" {
+		t.Fatalf("expected servers[0].urls rewrite, got %+v", sig.Servers)
+	}
+	if _, hasOldKey := sig.Servers[0]["url"]; hasOldKey {
+		t.Fatalf("expected old 'url' key to be removed: %+v", sig.Servers[0])
+	}
+
+	if _, err := client.GetKVSSignaling(context.Background(), "bad-tok", "80482C28CE69"); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired on 401, got %v", err)
+	}
+	if _, err := client.GetKVSSignaling(context.Background(), "valid-tok", "EXPIRED00001"); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired on code 2001, got %v", err)
+	}
+	if _, err := client.GetKVSSignaling(context.Background(), "valid-tok", "DEADBEEF0001"); !errors.Is(err, ErrKVSNotSupported) {
+		t.Fatalf("expected ErrKVSNotSupported on 404, got %v", err)
+	}
+}
+
+func TestDiscoverNativeKVSAndP2PMode(t *testing.T) {
+	wyzeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/v2/home_page/get_object_list" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"data": map[string]any{
+					"device_list": []map[string]any{
+						{
+							"mac":           "80482C28CE69",
+							"nickname":      "Back Yard Cam",
+							"product_type":  "Camera",
+							"product_model": "HL_CAM4",
+							"firmware_ver":  "4.52.9.100",
+							"enr":           "ENR1",
+							"conn_state":    1,
+							"device_params": map[string]any{"ip": "10.1.20.46", "p2p_id": "UID1", "dtls_flag": 1},
+						},
+						{
+							"mac":           "2CAA8E112233",
+							"nickname":      "Pet Cam",
+							"product_type":  "Camera",
+							"product_model": "WYZE_CAKP2JFUS",
+							"firmware_ver":  "4.36.11.1",
+							"enr":           "ENR2",
+							"conn_state":    1,
+							"device_params": map[string]any{"ip": "10.1.20.107", "p2p_id": "UID2", "dtls_flag": 1},
+						},
+						{
+							"mac":           "2CAA8E999999",
+							"nickname":      "Old V1",
+							"product_type":  "Camera",
+							"product_model": "WYZEC1",
+							"firmware_ver":  "3.9.4",
+							"enr":           "ENR3",
+							"conn_state":    1,
+							"device_params": map[string]any{"ip": "10.1.20.108", "p2p_id": "UID3", "dtls_flag": 0},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer wyzeAPI.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = wyzeAPI.URL
+	client.APIBaseURL = wyzeAPI.URL
+	prov := NewProviderWithClient(client)
+	prov.SetLocalWebPort(8100)
+
+	// Default mode: native KVS WebRTC for supported models, P2P fallback for WYZEC1.
+	cams, err := prov.Discover(context.Background(), map[string]string{}, map[string]string{"access_token": "tok-1"})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if len(cams) != 3 {
+		t.Fatalf("expected 3 cameras, got %d", len(cams))
+	}
+	wantV4 := "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze"
+	if cams[0].MainStreamURL != wantV4 || cams[0].SubStreamURL != "" || cams[0].Width != 2560 || cams[0].Height != 1440 || cams[0].Metadata["stream_backend"] != "native-kvs" {
+		t.Fatalf("unexpected native-kvs v4 cam: %+v", cams[0])
+	}
+	wantV3 := "webrtc:http://127.0.0.1:8100/api/wyze/signaling/2CAA8E112233?kvs#format=wyze"
+	if cams[1].MainStreamURL != wantV3 || cams[1].SubStreamURL != "" || cams[1].Width != 1920 || cams[1].Metadata["stream_backend"] != "native-kvs" {
+		t.Fatalf("unexpected native-kvs v3 cam: %+v", cams[1])
+	}
+	if !strings.HasPrefix(cams[2].MainStreamURL, "wyze://") || cams[2].Metadata["stream_backend"] != "go2rtc-p2p" {
+		t.Fatalf("expected WYZEC1 fallback to go2rtc-p2p, got %+v", cams[2])
+	}
+
+	// Explicit p2p mode switches all cameras to wyze://.
+	camsP2P, err := prov.Discover(context.Background(), map[string]string{"stream_mode": "p2p"}, map[string]string{"access_token": "tok-1"})
+	if err != nil {
+		t.Fatalf("Discover p2p failed: %v", err)
+	}
+	if !strings.HasPrefix(camsP2P[0].MainStreamURL, "wyze://") || camsP2P[0].SubStreamURL == "" || camsP2P[0].Metadata["stream_backend"] != "go2rtc-p2p" {
+		t.Fatalf("expected p2p mode for HL_CAM4, got %+v", camsP2P[0])
+	}
+}
+
+func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
+	sigAttempt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/signaling/device/80482C28CE69":
+			sigAttempt++
+			if r.Header.Get("Authorization") == "Bearer expired-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+				t.Fatalf("unexpected Authorization header: %q", r.Header.Get("Authorization"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"results": map[string]any{
+					"signalingUrl": "wss://kvs.example.com/ok",
+					"servers":      []any{},
+				},
+			})
+		case "/api/user/refresh":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "fresh-tok",
+				"refresh_token": "fresh-ref",
+				"user_id":       "u1",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = srv.URL
+	client.WebRTCBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	creds := map[string]string{"api_id": testUUID, "api_key": testAPIKey}
+	tokens := map[string]string{"access_token": "expired-tok", "refresh_token": "old-ref"}
+
+	sig, updated, err := prov.GetKVSSignaling(context.Background(), creds, tokens, "80482C28CE69")
+	if err != nil {
+		t.Fatalf("GetKVSSignaling refresh failed: %v", err)
+	}
+	if !updated || sigAttempt != 2 {
+		t.Fatalf("expected token refresh retry (updated=%v attempts=%d)", updated, sigAttempt)
+	}
+	if tokens["access_token"] != "fresh-tok" || tokens["refresh_token"] != "fresh-ref" {
+		t.Fatalf("expected updated tokens map, got %+v", tokens)
+	}
+	if sig.SignalingURL != "wss://kvs.example.com/ok" || sig.Result != "ok" {
+		t.Fatalf("unexpected signaling response: %+v", sig)
 	}
 }

@@ -349,6 +349,7 @@ $("wyzeForm").addEventListener("submit", async (e) => {
         password,
         api_id: apiId,
         api_key: apiKey,
+        stream_mode: $("wyzeStreamMode").value,
         proxy_url: proxyUrl,
         bridge_url: bridgeUrl,
         access_token: accessToken,
@@ -368,6 +369,7 @@ $("wyzeForm").addEventListener("submit", async (e) => {
     } else {
       toast(`Connected Wyze & discovered ${(res.cameras || []).length} camera(s)`);
       $("wyzeForm").reset();
+      $("wyzeStreamMode").value = "kvs";
       $("wyzeDtls").checked = true;
       validateWyzeHints();
       refreshAll();

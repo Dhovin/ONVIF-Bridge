@@ -83,6 +83,12 @@
                 <small id="hintApiKey" class="field-hint muted"></small>
               </label>
             </div>
+            <label>Stream Mode
+              <select id="wyzeStreamMode">
+                <option value="kvs" selected>Native KVS WebRTC (Recommended — single container, works across VLANs)</option>
+                <option value="p2p">Local LAN P2P Only (go2rtc wyze:// — same subnet only)</option>
+              </select>
+            </label>
             <details class="advanced-box">
               <summary>Advanced: Cloud Proxy / Wyze Bridge Relay / Existing Access Token</summary>
               <div class="stack" style="margin-top: 10px;">
@@ -104,7 +110,7 @@
             </details>
             <label class="checkbox-row">
               <input type="checkbox" id="wyzeDtls" checked>
-              <span>Enable DTLS local P2P encryption (recommended for Cam v3, v4, OG, Pan v3)</span>
+              <span>Enable DTLS local P2P encryption (applies to Local LAN P2P mode)</span>
             </label>
             <button type="submit" class="btn primary" id="btnConnectWyze">Connect &amp; Discover Cameras</button>
           </form>

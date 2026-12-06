@@ -154,6 +154,8 @@ func (c *Client) SyncCamera(ctx context.Context, cam config.Camera) error {
 		if err := c.PutStream(ctx, cam.Slug+"_sub", subSrc); err != nil {
 			return err
 		}
+	} else {
+		_ = c.DeleteStream(ctx, cam.Slug+"_sub")
 	}
 	return nil
 }

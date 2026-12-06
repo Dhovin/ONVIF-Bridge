@@ -23,19 +23,25 @@ var (
 )
 
 const (
-	DefaultAuthBaseURL = "https://auth-prod.api.wyze.com"
-	DefaultAPIBaseURL  = "https://api.wyzecam.com"
+	DefaultAuthBaseURL   = "https://auth-prod.api.wyze.com"
+	DefaultAPIBaseURL    = "https://api.wyzecam.com"
+	DefaultWebRTCBaseURL = "https://webrtc.api.wyze.com"
 
-	wyzeAppName     = "com.hualai.WyzeCam"
-	wyzeAppVer      = "com.hualai.WyzeCam___2.50.0.437"
-	wyzeAppVersion  = "2.50.0.437"
-	wyzePhoneID     = "bc151f39-787b-4871-be27-5a20fd0a1937"
-	wyzeSC          = "9f275790cab94a72bd206c8876429f3c"
-	wyzeSV          = "9d74946e652647e9b6c9d59326aef104"
-	wyzePhoneSystem = "1"
+	wyzeAppName       = "com.hualai.WyzeCam"
+	wyzeAppVer        = "com.hualai.WyzeCam___2.50.0.437"
+	wyzeAppVersion    = "2.50.0.437"
+	wyzeKVSAppVersion = "3.1.0.6"
+	wyzeKVSUserAgent  = "Wyze/3.1.0.6 (iPhone; iOS 17.1.1; Scale/3.00)"
+	wyzePhoneID       = "bc151f39-787b-4871-be27-5a20fd0a1937"
+	wyzeSC            = "9f275790cab94a72bd206c8876429f3c"
+	wyzeSV            = "9d74946e652647e9b6c9d59326aef104"
+	wyzePhoneSystem   = "1"
 )
 
-var ErrTokenExpired = errors.New("wyze access token expired or invalid")
+var (
+	ErrTokenExpired    = errors.New("wyze access token expired or invalid")
+	ErrKVSNotSupported = errors.New("wyze camera does not support WebRTC/KVS signaling")
+)
 
 // MFAChallengeError is returned by Login when Wyze requires a 2FA code.
 type MFAChallengeError struct {
@@ -71,16 +77,18 @@ type Device struct {
 
 // Client handles Wyze cloud API authentication and device enumeration.
 type Client struct {
-	AuthBaseURL string
-	APIBaseURL  string
-	HTTPClient  *http.Client
+	AuthBaseURL   string
+	APIBaseURL    string
+	WebRTCBaseURL string
+	HTTPClient    *http.Client
 }
 
 // NewClient constructs a Wyze API client with default production endpoints.
 func NewClient() *Client {
 	return &Client{
-		AuthBaseURL: DefaultAuthBaseURL,
-		APIBaseURL:  DefaultAPIBaseURL,
+		AuthBaseURL:   DefaultAuthBaseURL,
+		APIBaseURL:    DefaultAPIBaseURL,
+		WebRTCBaseURL: DefaultWebRTCBaseURL,
 		HTTPClient: &http.Client{
 			Timeout: 20 * time.Second,
 		},
@@ -435,6 +443,167 @@ func (c *Client) GetCameras(ctx context.Context, accessToken string) ([]Device, 
 		})
 	}
 	return cams, nil
+}
+
+// KVSSignalingResponse holds AWS KVS WebRTC signaling details formatted for go2rtc's #format=wyze.
+type KVSSignalingResponse struct {
+	Result       string           `json:"result"`
+	Cam          string           `json:"cam,omitempty"`
+	ClientID     string           `json:"ClientId"`
+	SignalingURL string           `json:"signalingUrl"`
+	Servers      []map[string]any `json:"servers"`
+}
+
+// GetKVSSignaling fetches AWS KVS WebRTC signaling credentials for a camera MAC from Wyze.
+func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (*KVSSignalingResponse, error) {
+	token := strings.TrimSpace(accessToken)
+	if token == "" {
+		return nil, ErrTokenExpired
+	}
+	cleanMAC := strings.ToUpper(strings.ReplaceAll(StripWhitespace(mac), ":", ""))
+	if cleanMAC == "" {
+		return nil, errors.New("wyze camera MAC address is required for KVS signaling")
+	}
+
+	baseURL := strings.TrimRight(c.WebRTCBaseURL, "/")
+	if baseURL == "" {
+		baseURL = DefaultWebRTCBaseURL
+	}
+	endpoint := fmt.Sprintf("%s/signaling/device/%s?use_trickle=true", baseURL, url.PathEscape(cleanMAC))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", wyzeKVSUserAgent)
+	req.Header.Set("Appversion", wyzeKVSAppVersion)
+	req.Header.Set("Env", "prod")
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("wyze KVS signaling request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read wyze KVS signaling response: %w", err)
+	}
+
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return nil, formatRateLimitError("kvs_signaling", resp, respBytes)
+	case http.StatusUnauthorized:
+		return nil, ErrTokenExpired
+	case http.StatusNotFound:
+		return nil, ErrKVSNotSupported
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, fmt.Errorf("decode wyze KVS signaling (HTTP %d): %w", resp.StatusCode, err)
+	}
+
+	codeStr := anyToCodeString(raw["code"])
+	if codeStr == "" {
+		codeStr = anyToCodeString(raw["errorCode"])
+	}
+	if codeStr == "2001" || codeStr == "1001" {
+		return nil, ErrTokenExpired
+	}
+	if codeStr != "" && codeStr != "0" && codeStr != "1" {
+		msg := anyToString(raw["msg"])
+		if msg == "" {
+			msg = anyToString(raw["description"])
+		}
+		if msg == "" {
+			msg = codeStr
+		}
+		return nil, fmt.Errorf("wyze KVS signaling error %s: %s", codeStr, msg)
+	}
+	if resp.StatusCode >= 400 {
+		msg := anyToString(raw["msg"])
+		if msg == "" {
+			msg = anyToString(raw["description"])
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(respBytes))
+		}
+		return nil, fmt.Errorf("wyze KVS signaling HTTP %d: %s", resp.StatusCode, msg)
+	}
+
+	payload := raw
+	if dataMap, ok := raw["data"].(map[string]any); ok && dataMap != nil {
+		payload = dataMap
+	}
+	results, ok := payload["results"].(map[string]any)
+	if !ok || results == nil {
+		return nil, errors.New("wyze KVS signaling response missing results object")
+	}
+
+	rawSigURL := anyToString(results["signalingUrl"])
+	if rawSigURL == "" {
+		return nil, errors.New("wyze KVS signaling response missing signalingUrl")
+	}
+	// Preserve '+' in AWS SigV4 URLs by using url.PathUnescape rather than url.QueryUnescape.
+	sigURL, unescErr := url.PathUnescape(rawSigURL)
+	if unescErr != nil {
+		sigURL = rawSigURL
+	}
+
+	var servers []map[string]any
+	if rawServers, ok := results["servers"].([]any); ok {
+		servers = make([]map[string]any, 0, len(rawServers))
+		for _, item := range rawServers {
+			srvMap, ok := item.(map[string]any)
+			if !ok || srvMap == nil {
+				continue
+			}
+			copied := make(map[string]any, len(srvMap))
+			for k, v := range srvMap {
+				copied[k] = v
+			}
+			if u, hasURL := copied["url"]; hasURL {
+				copied["urls"] = u
+				delete(copied, "url")
+			}
+			servers = append(servers, copied)
+		}
+	}
+
+	return &KVSSignalingResponse{
+		Result:       "ok",
+		Cam:          cleanMAC,
+		ClientID:     wyzePhoneID,
+		SignalingURL: sigURL,
+		Servers:      servers,
+	}, nil
+}
+
+func anyToString(v any) string {
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+func anyToCodeString(v any) string {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case float64:
+		if val == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%.0f", val)
+	case int:
+		if val == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%d", val)
+	default:
+		return ""
+	}
 }
 
 // Refresh exchanges a Wyze refresh_token for a new access_token without hitting /api/user/login.
