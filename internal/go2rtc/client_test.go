@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
 )
@@ -385,5 +386,59 @@ func TestDerivedSubDimensionsAndJPEGSize(t *testing.T) {
 	}
 	if _, _, err := DimensionsFromJPEG([]byte("not a jpeg")); err == nil {
 		t.Fatalf("expected error for non-JPEG input")
+	}
+}
+
+func TestSnapshotRateLimitCooldown(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "streams: nest: wrong status: 429 Too Many Requests", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+
+	if _, err := c.GetSnapshot(context.Background(), "hub_main"); err == nil {
+		t.Fatal("expected error from rate-limited upstream")
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", got)
+	}
+
+	// During the cooldown no request reaches go2rtc (so no new Nest session is opened).
+	now = now.Add(RateLimitCooldown / 2)
+	_, err := c.GetSnapshot(context.Background(), "hub_main")
+	if err == nil || !strings.Contains(err.Error(), "rate-limited") {
+		t.Fatalf("expected cooldown error, got %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("cooldown should suppress upstream requests, got %d hits", got)
+	}
+
+	// Other streams are unaffected.
+	_, _ = c.GetSnapshot(context.Background(), "other_main")
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("other stream should still be fetched, got %d hits", got)
+	}
+
+	// After the cooldown, fetching resumes.
+	now = now.Add(RateLimitCooldown)
+	_, _ = c.GetSnapshot(context.Background(), "hub_main")
+	if got := atomic.LoadInt32(&hits); got != 3 {
+		t.Fatalf("expected fetch to resume after cooldown, got %d hits", got)
+	}
+}
+
+func TestIsRateLimitError(t *testing.T) {
+	for _, s := range []string{"wrong status: 429 Too Many Requests", "RESOURCE_EXHAUSTED: Rate limited"} {
+		if !IsRateLimitError(s) {
+			t.Errorf("expected rate limit for %q", s)
+		}
+	}
+	if IsRateLimitError("wrong status: 400 Bad Request") {
+		t.Error("400 is not a rate limit")
 	}
 }

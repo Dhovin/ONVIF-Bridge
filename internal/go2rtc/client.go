@@ -29,6 +29,21 @@ type Client struct {
 	mu         sync.RWMutex
 	frameCache map[string]cachedFrame
 	lastErr    map[string]string
+	// coolUntil holds, per stream, when snapshot fetches may hit go2rtc again after the
+	// upstream answered "429 Too Many Requests" (e.g. Google SDM per-device limits).
+	coolUntil map[string]time.Time
+	now       func() time.Time
+}
+
+// RateLimitCooldown is how long snapshot fetches for a stream are paused after the
+// upstream reports HTTP 429. Each cold snapshot of an idle cloud stream (Google Nest)
+// opens a new upstream session, and retrying while rate-limited only extends the block.
+var RateLimitCooldown = 10 * time.Minute
+
+// IsRateLimitError reports whether a go2rtc/upstream error message is an HTTP 429.
+func IsRateLimitError(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "429") || strings.Contains(m, "too many requests") || strings.Contains(m, "resource_exhausted")
 }
 
 // StreamProducer describes one active upstream source/producer in go2rtc.
@@ -67,6 +82,8 @@ func NewClient(baseURL string) *Client {
 		},
 		frameCache: make(map[string]cachedFrame),
 		lastErr:    make(map[string]string),
+		coolUntil:  make(map[string]time.Time),
+		now:        time.Now,
 	}
 }
 
@@ -423,6 +440,16 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 		return cached.data, nil
 	}
 
+	c.mu.RLock()
+	until := c.coolUntil[streamName]
+	c.mu.RUnlock()
+	if c.now().Before(until) {
+		if ok && len(cached.data) > 0 {
+			return cached.data, nil
+		}
+		return nil, fmt.Errorf("upstream rate-limited (HTTP 429); snapshots paused until %s", until.Format(time.RFC3339))
+	}
+
 	data, status, err := c.fetchFrameOnce(ctx, streamName)
 	if err == nil && status == http.StatusOK && len(data) == 0 && ctx.Err() == nil {
 		select {
@@ -435,6 +462,11 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 
 	if err != nil {
 		c.setLastSnapshotErr(streamName, err.Error())
+		if IsRateLimitError(err.Error()) {
+			c.mu.Lock()
+			c.coolUntil[streamName] = c.now().Add(RateLimitCooldown)
+			c.mu.Unlock()
+		}
 		if ok && len(cached.data) > 0 {
 			return cached.data, nil
 		}
