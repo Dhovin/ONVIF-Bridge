@@ -1,10 +1,11 @@
 # ONVIF Bridge
 
-Single-container **Go + embedded `go2rtc`** gateway that connects to **Wyze** accounts (plus any RTSP/`go2rtc` camera stream) and exposes each camera as an independent, **UniFi Protect-compatible virtual ONVIF camera**.
+Single-container **Go + embedded `go2rtc`** gateway that connects to **Wyze**, **Google Nest / Google Home**, and any RTSP/`go2rtc` camera stream and exposes each camera as an independent, **UniFi Protect-compatible virtual ONVIF camera**.
 
 ## Features
 
 - **Wyze Account Auto-Discovery**: Authenticate with Wyze Email/Password + Wyze Developer API keys (including 2FA TOTP/SMS support, built-in native AWS KVS WebRTC signaling for single-container cross-VLAN streaming, optional cloud API proxy, and optional external `wyze-bridge` relay) to automatically discover cameras and expose them as ONVIF + RTSP streams.
+- **Google Nest / Google Home Auto-Discovery**: Connect Google Device Access (Smart Device Management API) credentials with built-in OAuth authorization & automatic refresh token exchange to auto-discover Nest cameras, doorbells, and Nest Hub Max displays via `go2rtc`'s native `nest:` WebRTC/RTSP streaming (including automatic 5-minute session renewal).
 - **UniFi Protect ONVIF Compatibility**:
   - Unique deterministic **UUID** and **Virtual MAC (`02:xx:...`)** per camera (preserved across restarts and IP changes).
   - Full Profile S/T SOAP 1.2 endpoints (`GetSystemDateAndTime`, `GetCapabilities`, `GetServices`, `GetDeviceInformation`, `GetNetworkInterfaces`, `GetProfiles`, `GetStreamUri`, `GetSnapshotUri`).
@@ -49,6 +50,20 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
    - **Native KVS WebRTC** is selected by default so supported cameras (Cam v2/v3/v4, OG, Pan v2/v3, Floodlight v2/Pro) stream in a single container even across isolated VLANs without needing `wyze-bridge` or UDP `32761` LAN discovery. *(Existing accounts should click **Sync** in the **Accounts** tab after updating to switch to native KVS WebRTC.)*
    - Expand **Advanced** if you want to route Wyze cloud auth/discovery through an HTTP/SOCKS5 proxy (`WYZE_PROXY_URL`), specify an external `wyze-bridge` relay URL (`WYZE_BRIDGE_URL`), or paste an existing `access_token`.
 3. Your Wyze cameras will appear automatically under **Cameras**. Click **Test ONVIF** to verify SOAP, WS-Security, RTSP, and JPEG snapshot delivery.
+
+## Google Nest / Google Home Setup
+
+1. **Create a Device Access Project**: Open the [Google Device Access Console](https://console.nest.google.com/device-access), register (Google charges a one-time \$5 developer fee), and create a project to get your **`Project ID`**.
+2. **Create OAuth Credentials & Enable SDM API**:
+   - In the [Google Cloud Console](https://console.cloud.google.com/), enable the **Smart Device Management API**.
+   - Configure the OAuth consent screen (External + add your Google account as a Test User while in testing mode).
+   - Under **APIs & Services → Credentials**, create an **OAuth client ID** of type **Web application**, add `https://www.google.com` as an **Authorized redirect URI**, and copy the **`Client ID`** and **`Client Secret`**.
+   - Back in the Google Device Access Console, link that **`Client ID`** to your Device Access project.
+3. **Connect in ONVIF Bridge**:
+   - Go to **Accounts → Google Nest**, paste your `Project ID`, `Client ID`, and `Client Secret`, then click **1. Open Google Authorization** and grant camera access to your home.
+   - Google will redirect your browser to `https://www.google.com/?code=...`. Copy the full URL from the address bar, paste it into **2. Authorization Code or Redirected URL**, and click **Connect & Discover Nest Cameras**.
+
+> **Nest Notes:** Wired Nest cameras/doorbells work best with UniFi Protect's continuous RTSP recording; battery-only cameras will drain quickly if streamed 24/7. Newer WebRTC Google Home/Nest cameras stream H.264 + Opus audio — if UniFi Protect has trouble with audio, click **Edit** on the camera in ONVIF Bridge and switch **Codec Mode** to **Transcode to H.264/AAC**.
 
 ## Adding Cameras to UniFi Protect
 

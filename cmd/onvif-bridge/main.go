@@ -15,6 +15,7 @@ import (
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
+	"github.com/onvif-bridge/onvif-bridge/internal/provider/nest"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/rtsp"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/wyze"
 	"github.com/onvif-bridge/onvif-bridge/internal/store"
@@ -42,6 +43,7 @@ func main() {
 
 	reg := provider.NewRegistry()
 	reg.Register(wyze.NewProviderWithPort(boot.WebPort))
+	reg.Register(nest.NewProvider())
 	reg.Register(rtsp.NewProvider())
 
 	netMgr := netmgr.NewManager(logger)

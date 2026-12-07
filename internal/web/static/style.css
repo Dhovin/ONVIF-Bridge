@@ -282,3 +282,27 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .field-hint { font-size: 0.76rem; min-height: 1.1em; }
 .field-hint.ok { color: var(--ok); }
 .field-hint.err { color: var(--err); }
+
+.provider-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.provider-tab {
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.provider-tab.active {
+  background: var(--accent);
+  color: #fff;
+}

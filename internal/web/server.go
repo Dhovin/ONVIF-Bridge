@@ -159,11 +159,15 @@ type accountDTO struct {
 }
 
 func toAccountDTO(a config.Account) accountDTO {
+	ident := a.Credentials["email"]
+	if ident == "" && a.Credentials["project_id"] != "" {
+		ident = "Project " + a.Credentials["project_id"]
+	}
 	return accountDTO{
 		ID:         a.ID,
 		Provider:   a.Provider,
 		Name:       a.Name,
-		Email:      a.Credentials["email"],
+		Email:      ident,
 		LastSync:   a.LastSync,
 		LastError:  a.LastError,
 		HasSession: a.Tokens["access_token"] != "",

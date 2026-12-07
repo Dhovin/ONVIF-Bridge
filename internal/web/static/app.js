@@ -382,6 +382,179 @@ $("wyzeForm").addEventListener("submit", async (e) => {
   }
 });
 
+// Account provider switcher (Wyze / Google Nest)
+function switchAccountProvider(which) {
+  const isNest = which === "nest";
+  $("provTabWyze").classList.toggle("active", !isNest);
+  $("provTabNest").classList.toggle("active", isNest);
+  $("wyzePanel").classList.toggle("hidden", isNest);
+  $("nestPanel").classList.toggle("hidden", !isNest);
+}
+$("provTabWyze").addEventListener("click", () => switchAccountProvider("wyze"));
+$("provTabNest").addEventListener("click", () => switchAccountProvider("nest"));
+
+function extractNestAuthCode(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("://")) {
+    try {
+      const u = new URL(trimmed);
+      const c = u.searchParams.get("code");
+      if (c && c.trim()) return stripAllSpaces(c);
+    } catch (_) {}
+  }
+  if (trimmed.startsWith("code=") || trimmed.includes("&code=")) {
+    try {
+      const params = new URLSearchParams(trimmed.replace(/^\?/, ""));
+      const c = params.get("code");
+      if (c && c.trim()) return stripAllSpaces(c);
+    } catch (_) {}
+  }
+  return stripAllSpaces(trimmed);
+}
+
+["nestProjectId", "nestClientId", "nestClientSecret", "nestRedirectUri", "nestRefreshToken"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  const clean = () => {
+    const cleaned = stripAllSpaces(el.value);
+    if (el.value !== cleaned) el.value = cleaned;
+    validateNestHints();
+  };
+  el.addEventListener("input", clean);
+  el.addEventListener("blur", clean);
+});
+$("nestAuthCode").addEventListener("input", validateNestHints);
+$("nestAuthCode").addEventListener("blur", () => {
+  const trimmed = $("nestAuthCode").value.trim();
+  if ($("nestAuthCode").value !== trimmed) $("nestAuthCode").value = trimmed;
+  validateNestHints();
+});
+
+function validateNestHints() {
+  const projectId = stripAllSpaces($("nestProjectId").value);
+  const clientId = stripAllSpaces($("nestClientId").value);
+  const clientSecret = stripAllSpaces($("nestClientSecret").value);
+  const authCode = extractNestAuthCode($("nestAuthCode").value);
+
+  if (!projectId) setHint("hintNestProjectId", "", "muted");
+  else if (UUID_RE.test(projectId)) setHint("hintNestProjectId", "36/36 UUID ✓", "ok");
+  else setHint("hintNestProjectId", `${projectId.length}/36 chars — must be a full UUID`, "err");
+
+  if (!clientId) setHint("hintNestClientId", "", "muted");
+  else if (clientId.includes(".apps.googleusercontent.com")) setHint("hintNestClientId", "OAuth Client ID ✓", "ok");
+  else setHint("hintNestClientId", "Expected *.apps.googleusercontent.com", "muted");
+
+  if (!clientSecret) setHint("hintNestClientSecret", "", "muted");
+  else setHint("hintNestClientSecret", `${clientSecret.length} chars ✓`, "muted");
+
+  if (!$("nestAuthCode").value.trim()) setHint("hintNestAuthCode", "", "muted");
+  else if (authCode) setHint("hintNestAuthCode", "Authorization code detected ✓", "ok");
+  else setHint("hintNestAuthCode", "Could not detect code parameter", "err");
+}
+
+$("btnNestAuthUrl").addEventListener("click", () => {
+  const errBox = $("nestError");
+  errBox.classList.add("hidden");
+  const projectId = stripAllSpaces($("nestProjectId").value);
+  const clientId = stripAllSpaces($("nestClientId").value);
+  const redirectUri = stripAllSpaces($("nestRedirectUri").value) || "https://www.google.com";
+  $("nestProjectId").value = projectId;
+  $("nestClientId").value = clientId;
+  $("nestRedirectUri").value = redirectUri;
+  validateNestHints();
+
+  if (!UUID_RE.test(projectId)) {
+    errBox.textContent = "Enter your 36-character Device Access Project ID before opening Google Authorization.";
+    errBox.classList.remove("hidden");
+    return;
+  }
+  if (!clientId) {
+    errBox.textContent = "Enter your Google OAuth Client ID before opening Google Authorization.";
+    errBox.classList.remove("hidden");
+    return;
+  }
+
+  const params = new URLSearchParams({
+    redirect_uri: redirectUri,
+    access_type: "offline",
+    prompt: "consent",
+    client_id: clientId,
+    response_type: "code",
+    scope: "https://www.googleapis.com/auth/sdm.service",
+  });
+  const authUrl = `https://nestservices.google.com/partnerconnections/${encodeURIComponent(projectId)}/auth?${params.toString()}`;
+  window.open(authUrl, "_blank", "noopener");
+});
+
+$("nestForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("btnConnectNest");
+  const errBox = $("nestError");
+  errBox.classList.add("hidden");
+  errBox.textContent = "";
+
+  const projectId = stripAllSpaces($("nestProjectId").value);
+  const clientId = stripAllSpaces($("nestClientId").value);
+  const clientSecret = stripAllSpaces($("nestClientSecret").value);
+  const redirectUri = stripAllSpaces($("nestRedirectUri").value) || "https://www.google.com";
+  const authCode = extractNestAuthCode($("nestAuthCode").value);
+  const refreshToken = stripAllSpaces($("nestRefreshToken").value);
+
+  $("nestProjectId").value = projectId;
+  $("nestClientId").value = clientId;
+  $("nestClientSecret").value = clientSecret;
+  $("nestRedirectUri").value = redirectUri;
+  $("nestRefreshToken").value = refreshToken;
+  validateNestHints();
+
+  const showErr = (msg) => {
+    errBox.textContent = msg;
+    errBox.classList.remove("hidden");
+  };
+  if (!UUID_RE.test(projectId)) {
+    return showErr(`Device Access Project ID must be a 36-character UUID (currently ${projectId.length} characters).`);
+  }
+  if (!clientId || !clientSecret) {
+    return showErr("Enter your OAuth Client ID and OAuth Client Secret.");
+  }
+  if (!authCode && !refreshToken) {
+    return showErr("Paste the redirected Google URL / Authorization Code (or an existing Refresh Token).");
+  }
+
+  btn.disabled = true;
+  try {
+    const payload = {
+      provider: "nest",
+      name: $("nestName").value.trim(),
+      credentials: {
+        project_id: projectId,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: redirectUri,
+        auth_code: authCode,
+        refresh_token: refreshToken,
+      },
+    };
+    const res = await api("/api/accounts", { method: "POST", body: JSON.stringify(payload) });
+    if (res.sync_error) {
+      showErr("Connected Google Nest account, but camera discovery failed: " + res.sync_error);
+      refreshAll();
+    } else {
+      toast(`Connected Google Nest & discovered ${(res.cameras || []).length} camera(s)`);
+      $("nestForm").reset();
+      $("nestRedirectUri").value = "https://www.google.com";
+      validateNestHints();
+      refreshAll();
+    }
+  } catch (err) {
+    showErr("Google Nest connection failed: " + err.message);
+    toast("Google Nest connection failed: " + err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // MFA submit
 $("mfaForm").addEventListener("submit", async (e) => {
   e.preventDefault();

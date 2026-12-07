@@ -44,7 +44,7 @@
       <div id="camerasGrid" class="cam-grid"></div>
       <div id="camerasEmpty" class="empty-state hidden">
         <h3>No cameras configured yet</h3>
-        <p>Connect your Wyze account under the <strong>Accounts</strong> tab, or add a custom RTSP / Test Pattern stream.</p>
+        <p>Connect your <strong>Wyze</strong> or <strong>Google Nest</strong> account under the <strong>Accounts</strong> tab, or add a custom RTSP / Test Pattern stream.</p>
       </div>
     </section>
 
@@ -52,7 +52,13 @@
     <section id="tab-accounts" class="tab-panel">
       <div class="split-grid">
         <div class="card">
-          <h2>Connect Wyze Account</h2>
+          <div class="provider-tabs">
+            <button type="button" class="provider-tab active" id="provTabWyze">Wyze</button>
+            <button type="button" class="provider-tab" id="provTabNest">Google Nest</button>
+          </div>
+
+          <div id="wyzePanel">
+            <h2>Connect Wyze Account</h2>
           <p class="muted">Generate a free <strong>Key ID</strong> and <strong>API Key</strong> at the <a href="https://developer-api-console.wyze.com" target="_blank" rel="noreferrer">Wyze Developer API Console</a>, then sign in below to auto-discover your Wyze cameras.</p>
           <div id="wyzeError" class="error-banner hidden"></div>
           <form id="wyzeForm" class="stack" autocomplete="off">
@@ -114,6 +120,53 @@
             </label>
             <button type="submit" class="btn primary" id="btnConnectWyze">Connect &amp; Discover Cameras</button>
           </form>
+          </div>
+
+          <div id="nestPanel" class="hidden">
+            <h2>Connect Google Nest Account</h2>
+            <p class="muted">Connect Google Nest / Google Home cameras via Google's Smart Device Management API: (1) create a project in the <a href="https://console.nest.google.com/device-access" target="_blank" rel="noreferrer">Device Access Console</a>, (2) create a Web OAuth client in <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud Console</a> (authorized redirect URI <code>https://www.google.com</code>) &amp; enable the SDM API, then (3) authorize below.</p>
+            <div id="nestError" class="error-banner hidden"></div>
+            <form id="nestForm" class="stack" autocomplete="off">
+              <label>Account Label (optional)
+                <input type="text" id="nestName" placeholder="Google Home" autocomplete="off">
+              </label>
+              <label>Device Access Project ID
+                <input type="text" id="nestProjectId" required placeholder="36-char UUID from Device Access Console" autocomplete="off" spellcheck="false">
+                <small id="hintNestProjectId" class="field-hint muted"></small>
+              </label>
+              <label>OAuth Client ID
+                <input type="text" id="nestClientId" required placeholder="123456-abc.apps.googleusercontent.com" autocomplete="off" spellcheck="false">
+                <small id="hintNestClientId" class="field-hint muted"></small>
+              </label>
+              <label>OAuth Client Secret
+                <div class="input-with-btn">
+                  <input type="password" id="nestClientSecret" required placeholder="GOCSPX-..." autocomplete="new-password" spellcheck="false">
+                  <button type="button" class="btn sm secondary toggle-vis" data-target="nestClientSecret">Show</button>
+                </div>
+                <small id="hintNestClientSecret" class="field-hint muted"></small>
+              </label>
+              <label>OAuth Redirect URI
+                <input type="text" id="nestRedirectUri" value="https://www.google.com" autocomplete="off" spellcheck="false">
+              </label>
+              <button type="button" class="btn secondary" id="btnNestAuthUrl">1. Open Google Authorization</button>
+              <label>2. Authorization Code or Redirected URL
+                <input type="text" id="nestAuthCode" placeholder="Paste full https://www.google.com/?code=... URL or the code value" autocomplete="off" spellcheck="false">
+                <small id="hintNestAuthCode" class="field-hint muted"></small>
+              </label>
+              <details class="advanced-box">
+                <summary>Or paste an existing Refresh Token</summary>
+                <div class="stack" style="margin-top: 10px;">
+                  <label>Refresh Token (optional)
+                    <div class="input-with-btn">
+                      <input type="password" id="nestRefreshToken" placeholder="1//..." autocomplete="new-password" spellcheck="false">
+                      <button type="button" class="btn sm secondary toggle-vis" data-target="nestRefreshToken">Show</button>
+                    </div>
+                  </label>
+                </div>
+              </details>
+              <button type="submit" class="btn primary" id="btnConnectNest">Connect &amp; Discover Nest Cameras</button>
+            </form>
+          </div>
         </div>
 
         <div class="card">
