@@ -110,7 +110,16 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	var in config.Settings
+	var in struct {
+		AdvertiseIP         string `json:"advertise_ip"`
+		NetworkMode         string `json:"network_mode"`
+		BaseONVIFPort       int    `json:"base_onvif_port"`
+		MacvlanParent       string `json:"macvlan_parent"`
+		Go2RTCRTSPPort      int    `json:"go2rtc_rtsp_port"`
+		DefaultONVIFUser    string `json:"default_onvif_user"`
+		DefaultONVIFPass    string `json:"default_onvif_pass"`
+		WSDiscoveryDisabled *bool  `json:"ws_discovery_disabled"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
@@ -137,6 +146,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimSpace(in.DefaultONVIFPass) != "" {
 			cur.DefaultONVIFPass = strings.TrimSpace(in.DefaultONVIFPass)
+		}
+		if in.WSDiscoveryDisabled != nil {
+			cur.WSDiscoveryDisabled = *in.WSDiscoveryDisabled
 		}
 		return nil
 	})
@@ -548,6 +560,9 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := patch["enabled"].(bool); ok {
 			c.Enabled = v
+		}
+		if v, ok := patch["discovery_hidden"].(bool); ok {
+			c.DiscoveryHidden = v
 		}
 		if v, ok := patch["audio_enabled"].(bool); ok {
 			c.AudioEnabled = v

@@ -105,13 +105,26 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 
 		existing, isRunning := m.running[cam.ID]
-		if isRunning && !needsRestart(existing.target.Camera, existing.server.Settings, cam, st.Settings) {
-			// Update metadata in place without bouncing socket.
-			existing.server.Camera = cam
-			existing.server.Settings = st.Settings
+		_, prevSettings := func() (config.Camera, config.Settings) {
+			if !isRunning {
+				return config.Camera{}, config.Settings{}
+			}
+			return existing.server.currentState()
+		}()
+		if isRunning && !needsRestart(existing.target.Camera, prevSettings, cam, st.Settings) {
+			wasDiscoverable := !prevSettings.WSDiscoveryDisabled && !existing.target.Camera.DiscoveryHidden
+			nowDiscoverable := !st.Settings.WSDiscoveryDisabled && !cam.DiscoveryHidden
+
+			existing.server.SetState(cam, st.Settings)
 			existing.target.Camera = cam
 			m.running[cam.ID] = existing
 			delete(m.errors, cam.ID)
+
+			if wasDiscoverable && !nowDiscoverable {
+				m.discovery.AnnounceBye(existing.target)
+			} else if !wasDiscoverable && nowDiscoverable {
+				m.discovery.AnnounceHello(existing.target)
+			}
 			continue
 		}
 
@@ -128,6 +141,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 
 		srv := NewVirtualCameraServer(cam, st.Settings, ep, m.go2rtc.Client(), m.logger)
+		srv.OnClientAdopted = m.handleCameraAdopted
 		if err := srv.Start(); err != nil {
 			m.netmgr.Release(cam.ID)
 			m.errors[cam.ID] = err.Error()
@@ -138,7 +152,9 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		t := DiscoveryTarget{Camera: cam, Endpoint: ep}
 		m.running[cam.ID] = runningCam{server: srv, target: t}
 		delete(m.errors, cam.ID)
-		m.discovery.AnnounceHello(t)
+		if !st.Settings.WSDiscoveryDisabled && !cam.DiscoveryHidden {
+			m.discovery.AnnounceHello(t)
+		}
 		m.logger.Info("virtual ONVIF camera started",
 			"name", cam.Name,
 			"ip", ep.AdvertiseIP,
@@ -147,12 +163,57 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		)
 	}
 
+	m.syncDiscoveryTargetsLocked(st.Settings)
+	return nil
+}
+
+func (m *Manager) syncDiscoveryTargetsLocked(settings config.Settings) {
+	if settings.WSDiscoveryDisabled {
+		m.discovery.SetTargets(nil)
+		return
+	}
 	targets := make([]DiscoveryTarget, 0, len(m.running))
 	for _, rc := range m.running {
+		if rc.target.Camera.DiscoveryHidden {
+			continue
+		}
 		targets = append(targets, rc.target)
 	}
 	m.discovery.SetTargets(targets)
-	return nil
+}
+
+func (m *Manager) handleCameraAdopted(cameraID, remoteIP string) {
+	cam, err := m.store.GetCamera(cameraID)
+	if err != nil || cam.DiscoveryHidden {
+		return
+	}
+	if _, err := m.store.UpdateCamera(cameraID, func(c *config.Camera) error {
+		c.DiscoveryHidden = true
+		return nil
+	}); err != nil {
+		m.logger.Warn("failed to mark camera discovery hidden", "camera_id", cameraID, "error", err)
+		return
+	}
+
+	settings := m.store.Settings()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rc, ok := m.running[cameraID]
+	if !ok {
+		return
+	}
+	rc.target.Camera.DiscoveryHidden = true
+	rc.server.SetState(rc.target.Camera, settings)
+	m.running[cameraID] = rc
+
+	m.discovery.AnnounceBye(rc.target)
+	m.syncDiscoveryTargetsLocked(settings)
+	m.logger.Info("camera adopted by remote ONVIF client; pausing WS-Discovery",
+		"camera", rc.target.Camera.Name,
+		"remote_ip", remoteIP,
+	)
 }
 
 // Stop shuts down all virtual camera servers and releases virtual network interfaces.

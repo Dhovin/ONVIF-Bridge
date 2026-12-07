@@ -3,6 +3,7 @@ package onvif
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,5 +188,122 @@ func TestWSDiscoveryProbeParsingAndMatch(t *testing.T) {
 		!strings.Contains(matchXML, "http://192.168.1.50:8001/onvif/device_service") ||
 		!strings.Contains(matchXML, "<a:RelatesTo>"+msgID+"</a:RelatesTo>") {
 		t.Fatalf("ProbeMatches missing expected fields:\n%s", matchXML)
+	}
+	if !strings.Contains(matchXML, "onvif://www.onvif.org/MAC/"+cam.VirtualMAC) {
+		t.Fatalf("expected ProbeMatches MAC scope with colons matching VirtualMAC:\n%s", matchXML)
+	}
+}
+
+func TestRemoteAdoptionTriggersDiscoveryCallback(t *testing.T) {
+	settings := testSettings()
+	cam := testCamera("cam-adopt-1", "back_yard", "02:72:cc:76:4d:9a", 8001)
+	ep := netmgr.CameraEndpoint{
+		BindIP:      "127.0.0.1",
+		AdvertiseIP: "127.0.0.1",
+		ONVIFPort:   0,
+		RTSPHost:    "127.0.0.1",
+		RTSPPort:    8554,
+		VirtualMAC:  cam.VirtualMAC,
+	}
+
+	srv := NewVirtualCameraServer(cam, settings, ep, fakeSnapshotFetcher{}, nil)
+	adoptedCh := make(chan [2]string, 4)
+	srv.OnClientAdopted = func(cameraID, remoteIP string) {
+		adoptedCh <- [2]string{cameraID, remoteIP}
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop(context.Background())
+	srv.Endpoint.AdvertiseIP = "127.0.0.1"
+
+	// 1. Loopback RunSelfTest must NOT trigger OnClientAdopted.
+	res := RunSelfTest(context.Background(), srv.baseURL()+"/onvif/device_service", "onvif", "secretpass")
+	if !res.Passed {
+		t.Fatalf("RunSelfTest failed: %+v", res)
+	}
+	select {
+	case got := <-adoptedCh:
+		t.Fatalf("expected loopback self-test not to trigger OnClientAdopted, got %+v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	makeSignedSOAP := func(actionBody string) *http.Request {
+		nonce := base64.StdEncoding.EncodeToString([]byte("nonce-remote-1"))
+		created := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+		digest, err := ComputePasswordDigest(nonce, created, "secretpass")
+		if err != nil {
+			t.Fatal(err)
+		}
+		xmlBody := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Header>
+    <wsse:Security xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
+                   xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+      <wsse:UsernameToken>
+        <wsse:Username>onvif</wsse:Username>
+        <wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">%s</wsse:Password>
+        <wsse:Nonce>%s</wsse:Nonce>
+        <wsu:Created>%s</wsu:Created>
+      </wsse:UsernameToken>
+    </wsse:Security>
+  </s:Header>
+  <s:Body>%s</s:Body>
+</s:Envelope>`, digest, nonce, created, actionBody)
+		req := httptest.NewRequest(http.MethodPost, "/onvif/media_service", strings.NewReader(xmlBody))
+		req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+		return req
+	}
+
+	// 2. Even from non-loopback IP, X-ONVIF-Bridge-SelfTest header suppresses callback.
+	selfReq := makeSignedSOAP(`<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetStreamUri>`)
+	selfReq.RemoteAddr = "192.168.10.1:54321"
+	selfReq.Header.Set("X-ONVIF-Bridge-SelfTest", "1")
+	selfRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(selfRec, selfReq)
+	if selfRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on signed GetStreamUri, got %d", selfRec.Code)
+	}
+	select {
+	case got := <-adoptedCh:
+		t.Fatalf("expected self-test header to suppress OnClientAdopted, got %+v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 3. GetDiscoveryMode initially returns Discoverable.
+	discReq := makeSignedSOAP(`<tds:GetDiscoveryMode xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>`)
+	discReq.RemoteAddr = "192.168.10.1:54321"
+	discRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(discRec, discReq)
+	if discRec.Code != http.StatusOK || !strings.Contains(discRec.Body.String(), "<tds:DiscoveryMode>Discoverable</tds:DiscoveryMode>") {
+		t.Fatalf("expected Discoverable mode, got status=%d body=%s", discRec.Code, discRec.Body.String())
+	}
+
+	// 4. Remote NVR GetStreamUri MUST fire OnClientAdopted with cameraID and remote IP.
+	adoptReq := makeSignedSOAP(`<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetStreamUri>`)
+	adoptReq.RemoteAddr = "192.168.10.1:54321"
+	adoptRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(adoptRec, adoptReq)
+	if adoptRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on remote GetStreamUri, got %d", adoptRec.Code)
+	}
+	select {
+	case got := <-adoptedCh:
+		if got[0] != cam.ID || got[1] != "192.168.10.1" {
+			t.Fatalf("unexpected callback args: %+v", got)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected OnClientAdopted to fire for remote GetStreamUri")
+	}
+
+	// 5. After marking DiscoveryHidden=true, GetDiscoveryMode returns NonDiscoverable.
+	cam.DiscoveryHidden = true
+	srv.SetState(cam, settings)
+	discReq2 := makeSignedSOAP(`<tds:GetDiscoveryMode xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>`)
+	discReq2.RemoteAddr = "192.168.10.1:54321"
+	discRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(discRec2, discReq2)
+	if discRec2.Code != http.StatusOK || !strings.Contains(discRec2.Body.String(), "<tds:DiscoveryMode>NonDiscoverable</tds:DiscoveryMode>") {
+		t.Fatalf("expected NonDiscoverable mode after adoption, got status=%d body=%s", discRec2.Code, discRec2.Body.String())
 	}
 }

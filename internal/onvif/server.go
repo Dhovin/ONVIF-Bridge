@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
@@ -23,13 +24,15 @@ type SnapshotFetcher interface {
 
 // VirtualCameraServer serves ONVIF SOAP and HTTP snapshot endpoints for one camera.
 type VirtualCameraServer struct {
-	Camera   config.Camera
-	Settings config.Settings
-	Endpoint netmgr.CameraEndpoint
-	Fetcher  SnapshotFetcher
-	Logger   *slog.Logger
-	NowFunc  func() time.Time
+	Camera          config.Camera
+	Settings        config.Settings
+	Endpoint        netmgr.CameraEndpoint
+	Fetcher         SnapshotFetcher
+	Logger          *slog.Logger
+	NowFunc         func() time.Time
+	OnClientAdopted func(cameraID, remoteIP string)
 
+	mu         sync.RWMutex
 	httpServer *http.Server
 	listener   net.Listener
 }
@@ -108,6 +111,32 @@ func (s *VirtualCameraServer) now() time.Time {
 	return time.Now()
 }
 
+func (s *VirtualCameraServer) currentState() (config.Camera, config.Settings) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Camera, s.Settings
+}
+
+// SetState updates camera and settings metadata safely for an active virtual camera server.
+func (s *VirtualCameraServer) SetState(cam config.Camera, settings config.Settings) {
+	s.mu.Lock()
+	s.Camera = cam
+	s.Settings = settings
+	s.mu.Unlock()
+}
+
+func isLoopbackRemote(remoteAddr string) (string, bool) {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), ip.IsLoopback()
+	}
+	return host, strings.EqualFold(host, "localhost")
+}
+
 func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -126,13 +155,14 @@ func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	user, pass := s.Camera.EffectiveCredentials(s.Settings)
+	cam, settings := s.currentState()
+	user, pass := cam.EffectiveCredentials(settings)
 	if !ValidateSOAPAuth(r, body, action, user, pass, s.now().UTC()) {
 		WriteSOAPFault(w, http.StatusUnauthorized, "ter:NotAuthorized", "invalid or missing ONVIF credentials")
 		return
 	}
 
-	respXML, status, ok := s.dispatchSOAP(action, bodyParams)
+	respXML, status, ok := s.dispatchSOAP(cam, settings, action, bodyParams)
 	if !ok {
 		WriteSOAPFault(w, http.StatusBadRequest, "ter:ActionNotSupported", "unsupported ONVIF action: "+action)
 		return
@@ -141,9 +171,19 @@ func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(respXML))
+
+	if status == http.StatusOK &&
+		s.OnClientAdopted != nil &&
+		!cam.DiscoveryHidden &&
+		r.Header.Get("X-ONVIF-Bridge-SelfTest") == "" &&
+		(action == "GetStreamUri" || action == "GetSnapshotUri" || action == "GetProfiles") {
+		if remoteIP, isLoop := isLoopbackRemote(r.RemoteAddr); !isLoop {
+			go s.OnClientAdopted(cam.ID, remoteIP)
+		}
+	}
 }
 
-func (s *VirtualCameraServer) dispatchSOAP(action string, params map[string]string) (string, int, bool) {
+func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Settings, action string, params map[string]string) (string, int, bool) {
 	switch action {
 	case "GetSystemDateAndTime":
 		return BuildGetSystemDateAndTimeResponse(s.now()), http.StatusOK, true
@@ -152,56 +192,56 @@ func (s *VirtualCameraServer) dispatchSOAP(action string, params map[string]stri
 	case "GetServices":
 		return BuildGetServicesResponse(s.baseURL()), http.StatusOK, true
 	case "GetDeviceInformation":
-		return BuildGetDeviceInformationResponse(s.Camera), http.StatusOK, true
+		return BuildGetDeviceInformationResponse(cam), http.StatusOK, true
 	case "GetNetworkInterfaces":
 		return BuildGetNetworkInterfacesResponse(s.Endpoint), http.StatusOK, true
 	case "GetScopes":
-		return BuildGetScopesResponse(s.Camera, s.Endpoint), http.StatusOK, true
+		return BuildGetScopesResponse(cam, s.Endpoint), http.StatusOK, true
 	case "GetHostname":
-		return BuildGetHostnameResponse(s.Camera), http.StatusOK, true
+		return BuildGetHostnameResponse(cam), http.StatusOK, true
 	case "GetDNS":
 		return BuildGetDNSResponse(), http.StatusOK, true
 	case "GetNetworkProtocols":
 		return BuildGetNetworkProtocolsResponse(s.Endpoint), http.StatusOK, true
 	case "GetDiscoveryMode":
-		return BuildGetDiscoveryModeResponse(), http.StatusOK, true
+		return BuildGetDiscoveryModeResponse(!cam.DiscoveryHidden && !settings.WSDiscoveryDisabled), http.StatusOK, true
 	case "GetProfiles":
-		return BuildGetProfilesResponse(s.Camera), http.StatusOK, true
+		return BuildGetProfilesResponse(cam), http.StatusOK, true
 	case "GetProfile":
 		token := params["ProfileToken"]
-		if xmlOut, found := BuildGetProfileResponse(s.Camera, token); found {
+		if xmlOut, found := BuildGetProfileResponse(cam, token); found {
 			return xmlOut, http.StatusOK, true
 		}
 		return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
 	case "GetVideoSources":
-		return BuildGetVideoSourcesResponse(s.Camera), http.StatusOK, true
+		return BuildGetVideoSourcesResponse(cam), http.StatusOK, true
 	case "GetVideoSourceConfigurations":
-		return BuildGetVideoSourceConfigurationsResponse(s.Camera), http.StatusOK, true
+		return BuildGetVideoSourceConfigurationsResponse(cam), http.StatusOK, true
 	case "GetVideoEncoderConfigurations":
-		return BuildGetVideoEncoderConfigurationsResponse(s.Camera), http.StatusOK, true
+		return BuildGetVideoEncoderConfigurationsResponse(cam), http.StatusOK, true
 	case "GetVideoEncoderConfigurationOptions":
-		return BuildGetVideoEncoderConfigurationOptionsResponse(s.Camera), http.StatusOK, true
+		return BuildGetVideoEncoderConfigurationOptionsResponse(cam), http.StatusOK, true
 	case "GetAudioSources":
-		return BuildGetAudioSourcesResponse(s.Camera), http.StatusOK, true
+		return BuildGetAudioSourcesResponse(cam), http.StatusOK, true
 	case "GetAudioEncoderConfigurations":
-		return BuildGetAudioEncoderConfigurationsResponse(s.Camera), http.StatusOK, true
+		return BuildGetAudioEncoderConfigurationsResponse(cam), http.StatusOK, true
 	case "GetStreamUri":
 		token := params["ProfileToken"]
-		if token == "profile_2" && s.Camera.SubStreamURL == "" {
+		if token == "profile_2" && cam.SubStreamURL == "" {
 			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
 		}
 		streamSuffix := "_main"
 		if token == "profile_2" {
 			streamSuffix = "_sub"
 		}
-		rtspURI := fmt.Sprintf("rtsp://%s:%d/%s%s", s.Endpoint.RTSPHost, s.Endpoint.RTSPPort, s.Camera.Slug, streamSuffix)
+		rtspURI := fmt.Sprintf("rtsp://%s:%d/%s%s", s.Endpoint.RTSPHost, s.Endpoint.RTSPPort, cam.Slug, streamSuffix)
 		return BuildGetStreamUriResponse(rtspURI), http.StatusOK, true
 	case "GetSnapshotUri":
 		token := params["ProfileToken"]
 		if token == "" {
 			token = "profile_1"
 		}
-		if token == "profile_2" && s.Camera.SubStreamURL == "" {
+		if token == "profile_2" && cam.SubStreamURL == "" {
 			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
 		}
 		snapURI := fmt.Sprintf("%s/onvif/snapshot/%s", s.baseURL(), token)
@@ -214,7 +254,8 @@ func (s *VirtualCameraServer) dispatchSOAP(action string, params map[string]stri
 }
 
 func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	user, pass := s.Camera.EffectiveCredentials(s.Settings)
+	cam, settings := s.currentState()
+	user, pass := cam.EffectiveCredentials(settings)
 	if !ValidateHTTPAuth(r, user, pass) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="ONVIF Snapshot"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -227,9 +268,9 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 	}
 
 	profile := strings.TrimPrefix(r.URL.Path, "/onvif/snapshot/")
-	streamName := s.Camera.Slug + "_main"
-	if profile == "profile_2" && s.Camera.SubStreamURL != "" {
-		streamName = s.Camera.Slug + "_sub"
+	streamName := cam.Slug + "_main"
+	if profile == "profile_2" && cam.SubStreamURL != "" {
+		streamName = cam.Slug + "_sub"
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

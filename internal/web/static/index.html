@@ -213,6 +213,11 @@
               <input type="text" id="setOnvifPass" required>
             </label>
           </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="setWsDiscovery" checked>
+            <span>Enable WS-Discovery auto-broadcast (UDP 3702)</span>
+          </label>
+          <small class="muted" style="margin-top:-6px;">Adopted cameras automatically pause WS-Discovery to prevent duplicate UniFi Protect "Click to Adopt" prompts.</small>
           <button type="submit" class="btn primary">Save &amp; Reconcile Cameras</button>
         </form>
       </div>

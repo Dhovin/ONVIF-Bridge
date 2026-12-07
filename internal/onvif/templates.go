@@ -239,11 +239,15 @@ func BuildGetNetworkProtocolsResponse(ep netmgr.CameraEndpoint) string {
     </tds:GetNetworkProtocolsResponse>`, ep.ONVIFPort, ep.RTSPPort))
 }
 
-func BuildGetDiscoveryModeResponse() string {
-	return soapEnvelope(`
+func BuildGetDiscoveryModeResponse(discoverable bool) string {
+	mode := "Discoverable"
+	if !discoverable {
+		mode = "NonDiscoverable"
+	}
+	return soapEnvelope(fmt.Sprintf(`
     <tds:GetDiscoveryModeResponse>
-      <tds:DiscoveryMode>Discoverable</tds:DiscoveryMode>
-    </tds:GetDiscoveryModeResponse>`)
+      <tds:DiscoveryMode>%s</tds:DiscoveryMode>
+    </tds:GetDiscoveryModeResponse>`, mode))
 }
 
 func profileXML(cam config.Camera, token, name string, w, h, bitrate int) string {
@@ -490,6 +494,6 @@ func CameraScopes(cam config.Camera, ep netmgr.CameraEndpoint) []string {
 		"onvif://www.onvif.org/Profile/Streaming",
 		"onvif://www.onvif.org/hardware/" + safeModel,
 		"onvif://www.onvif.org/name/" + safeName,
-		"onvif://www.onvif.org/MAC/" + strings.ReplaceAll(ep.VirtualMAC, ":", ""),
+		"onvif://www.onvif.org/MAC/" + ep.VirtualMAC,
 	}
 }

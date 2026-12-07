@@ -91,6 +91,7 @@ function renderCameras(cams) {
         <div class="cam-badges">
           <span class="badge ${rt.running ? "ok" : "err"}">${rt.running ? "ONVIF Active" : "Stopped"}</span>
           <span class="badge">${esc(c.provider.toUpperCase())}</span>
+          ${c.discovery_hidden ? `<span class="badge">Adopted</span>` : ""}
         </div>
       </div>
       <div class="cam-body">
@@ -113,6 +114,7 @@ function renderCameras(cams) {
         <div class="cam-actions">
           <button class="btn sm primary" data-test="${c.id}">Test ONVIF</button>
           <button class="btn sm secondary" data-edit="${c.id}">Edit</button>
+          <button class="btn sm secondary" data-disc="${c.id}">${c.discovery_hidden ? "Re-advertise" : "Hide Discovery"}</button>
           <button class="btn sm danger" data-delcam="${c.id}">Delete</button>
         </div>
       </div>
@@ -146,6 +148,20 @@ function renderCameras(cams) {
 
   grid.querySelectorAll("[data-edit]").forEach((b) => {
     b.addEventListener("click", () => openEditModal(b.dataset.edit));
+  });
+
+  grid.querySelectorAll("[data-disc]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const rt = camerasCache.find((x) => x.camera.id === b.dataset.disc);
+      if (!rt) return;
+      const nextHidden = !rt.camera.discovery_hidden;
+      await api(`/api/cameras/${rt.camera.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ discovery_hidden: nextHidden }),
+      });
+      toast(nextHidden ? "WS-Discovery paused (Bye sent)" : "WS-Discovery re-advertised (Hello sent)");
+      refreshAll();
+    });
   });
 
   grid.querySelectorAll("[data-delcam]").forEach((b) => {
@@ -215,6 +231,7 @@ function fillSettings(s) {
   $("setMacvlanParent").value = s.macvlan_parent || "eth0";
   $("setOnvifUser").value = s.default_onvif_user || "onvif";
   $("setOnvifPass").value = s.default_onvif_pass || "onvif1234";
+  $("setWsDiscovery").checked = !s.ws_discovery_disabled;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -665,6 +682,7 @@ $("settingsForm").addEventListener("submit", async (e) => {
         macvlan_parent: $("setMacvlanParent").value.trim(),
         default_onvif_user: $("setOnvifUser").value.trim(),
         default_onvif_pass: $("setOnvifPass").value.trim(),
+        ws_discovery_disabled: !$("setWsDiscovery").checked,
       }),
     });
     toast("Settings saved & cameras reconciled");

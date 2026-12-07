@@ -233,6 +233,7 @@ func postSOAP(ctx context.Context, client *http.Client, endpoint, username, pass
 		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+	req.Header.Set("X-ONVIF-Bridge-SelfTest", "1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err

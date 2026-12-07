@@ -37,9 +37,10 @@ type Settings struct {
 	NetworkMode      string `json:"network_mode"`
 	BaseONVIFPort    int    `json:"base_onvif_port"`
 	MacvlanParent    string `json:"macvlan_parent"`
-	Go2RTCRTSPPort   int    `json:"go2rtc_rtsp_port"`
-	DefaultONVIFUser string `json:"default_onvif_user"`
-	DefaultONVIFPass string `json:"default_onvif_pass"`
+	Go2RTCRTSPPort      int    `json:"go2rtc_rtsp_port"`
+	DefaultONVIFUser    string `json:"default_onvif_user"`
+	DefaultONVIFPass    string `json:"default_onvif_pass"`
+	WSDiscoveryDisabled bool   `json:"ws_discovery_disabled,omitempty"`
 }
 
 // Account represents a connected third-party camera service account.
@@ -82,6 +83,7 @@ type Camera struct {
 	CodecMode        string            `json:"codec_mode"`
 	Enabled          bool              `json:"enabled"`
 	Online           bool              `json:"online"`
+	DiscoveryHidden  bool              `json:"discovery_hidden,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
