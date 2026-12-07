@@ -13,7 +13,23 @@ const (
 
 	CodecPassthrough   = "passthrough"
 	CodecTranscodeH264 = "transcode_h264"
+
+	HWAccelAuto  = "auto"
+	HWAccelNVENC = "nvenc"
+	HWAccelCPU   = "cpu"
 )
+
+// NormalizeHWAccel normalizes a hardware acceleration mode to "auto", "nvenc", or "cpu".
+func NormalizeHWAccel(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case HWAccelNVENC, "cuda", "gpu":
+		return HWAccelNVENC
+	case HWAccelCPU, "software", "off", "none":
+		return HWAccelCPU
+	default:
+		return HWAccelAuto
+	}
+}
 
 // BootstrapConfig holds startup configuration read from environment variables.
 type BootstrapConfig struct {
@@ -30,19 +46,21 @@ type BootstrapConfig struct {
 	DefaultONVIFUser string
 	DefaultONVIFPass string
 	DebugMode        bool
+	HWAccel          string
 }
 
 // Settings holds persistent runtime settings editable from the Web UI.
 type Settings struct {
-	AdvertiseIP      string `json:"advertise_ip"`
-	NetworkMode      string `json:"network_mode"`
-	BaseONVIFPort    int    `json:"base_onvif_port"`
-	MacvlanParent    string `json:"macvlan_parent"`
+	AdvertiseIP         string `json:"advertise_ip"`
+	NetworkMode         string `json:"network_mode"`
+	BaseONVIFPort       int    `json:"base_onvif_port"`
+	MacvlanParent       string `json:"macvlan_parent"`
 	Go2RTCRTSPPort      int    `json:"go2rtc_rtsp_port"`
 	DefaultONVIFUser    string `json:"default_onvif_user"`
 	DefaultONVIFPass    string `json:"default_onvif_pass"`
 	WSDiscoveryDisabled bool   `json:"ws_discovery_disabled,omitempty"`
 	DebugMode           bool   `json:"debug_mode,omitempty"`
+	HWAccel             string `json:"hw_accel,omitempty"`
 }
 
 // Account represents a connected third-party camera service account.
@@ -123,6 +141,7 @@ func LoadBootstrap() BootstrapConfig {
 		DefaultONVIFUser: getEnv("DEFAULT_ONVIF_USER", "onvif"),
 		DefaultONVIFPass: getEnv("DEFAULT_ONVIF_PASS", "onvif1234"),
 		DebugMode:        getEnvDebug(),
+		HWAccel:          NormalizeHWAccel(os.Getenv("HW_ACCEL")),
 	}
 }
 
@@ -145,6 +164,7 @@ func (b BootstrapConfig) DefaultSettings() Settings {
 		DefaultONVIFUser: b.DefaultONVIFUser,
 		DefaultONVIFPass: b.DefaultONVIFPass,
 		DebugMode:        b.DebugMode,
+		HWAccel:          NormalizeHWAccel(b.HWAccel),
 	}
 }
 

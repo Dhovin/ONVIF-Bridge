@@ -214,6 +214,14 @@
               <input type="text" id="setOnvifPass" required>
             </label>
           </div>
+          <label>Hardware Transcoding (GPU)
+            <select id="setHwAccel">
+              <option value="auto">Auto (Use NVIDIA NVENC if available, else CPU)</option>
+              <option value="nvenc">NVIDIA NVENC GPU (h264_nvenc)</option>
+              <option value="cpu">CPU Software (libx264)</option>
+            </select>
+            <small class="muted">Requires NVIDIA runtime passthrough (<code>--runtime=nvidia</code>) on Unraid/Docker.</small>
+          </label>
           <label class="checkbox-row">
             <input type="checkbox" id="setWsDiscovery" checked>
             <span>Enable WS-Discovery auto-broadcast (UDP 3702)</span>
@@ -246,7 +254,10 @@
       </div>
 
       <div class="card" style="margin-bottom: 18px;">
-        <h3>Live Feed Status</h3>
+        <div class="panel-header" style="margin-bottom: 10px;">
+          <h3 style="margin:0;">Live Feed Status</h3>
+          <span id="diagHardwareBadge" class="badge muted"></span>
+        </div>
         <div id="diagFeeds" class="stack"></div>
         <pre id="diagProbeOutput" class="probe-pre hidden"></pre>
       </div>

@@ -22,6 +22,18 @@ services:
       - DEFAULT_ONVIF_PASS=onvif1234
       # Set to your Docker host's LAN IP (recommended when using port mappings)
       - ADVERTISE_IP=${ADVERTISE_IP:-}
+      - HW_ACCEL=${HW_ACCEL:-auto}
+      # Optional NVIDIA GPU passthrough for NVENC hardware transcoding (e.g. Quadro P4000):
+      # Also add runtime: nvidia or deploy.resources.reservations.devices below.
+      # - NVIDIA_VISIBLE_DEVICES=all
+      # - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, video]
     volumes:
       - onvif_data:/data
 

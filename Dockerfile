@@ -9,9 +9,11 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/onvif-bridge ./cmd/onvif-bridge
 
-# Stage 3: Minimal runtime image
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates ffmpeg iproute2 tzdata
+# Stage 3: Minimal Debian runtime image (glibc required for NVIDIA Container Toolkit / NVENC)
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ffmpeg iproute2 tzdata wget \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=go2rtc /usr/local/bin/go2rtc /usr/local/bin/go2rtc
 COPY --from=builder /out/onvif-bridge /usr/local/bin/onvif-bridge
@@ -22,7 +24,10 @@ ENV DATA_DIR=/data \
     GO2RTC_API_PORT=1984 \
     GO2RTC_RTSP_PORT=8554 \
     NETWORK_MODE=ports \
-    BASE_ONVIF_PORT=8001
+    BASE_ONVIF_PORT=8001 \
+    HW_ACCEL=auto \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 VOLUME ["/data"]
 

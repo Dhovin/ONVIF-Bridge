@@ -754,3 +754,59 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		t.Fatalf("expected backoff to restart from step 0 -> idx 1 after reset, got %d", mgr.watchdogCooldownIdx)
 	}
 }
+
+func TestWatchdogOrphanedTwoStagePipeline(t *testing.T) {
+	st, err := store.New(t.TempDir(), config.BootstrapConfig{
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	_, err = st.AddCamera(config.Camera{
+		Name:          "Office Camera",
+		Slug:          "office_camera",
+		Provider:      "nest",
+		MainStreamURL: "nest:?device_id=1",
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("AddCamera nest failed: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(st, nil, nil, logger)
+
+	current := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return current }
+
+	reloads := 0
+	mgr.reloadFn = func(_ context.Context, _ config.State) error {
+		reloads++
+		return nil
+	}
+
+	orphanedStatus := map[string]go2rtc.StreamStatus{
+		"office_camera_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 24, FormatName: "rtsp", BytesRecv: 3000000}},
+			Consumers: []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "192.168.10.1:37148"}},
+		},
+		"office_camera_main_raw": {
+			Producers: []go2rtc.StreamProducer{{ID: 0, FormatName: "", BytesRecv: 0}},
+			Consumers: nil,
+		},
+	}
+
+	mgr.checkStalledStreams(context.Background(), orphanedStatus)
+	current = current.Add(40 * time.Second)
+	mgr.checkStalledStreams(context.Background(), orphanedStatus)
+	if reloads != 0 {
+		t.Fatalf("expected 0 reloads before 45s orphaned threshold, got %d", reloads)
+	}
+
+	current = current.Add(5 * time.Second)
+	mgr.checkStalledStreams(context.Background(), orphanedStatus)
+	if reloads != 1 {
+		t.Fatalf("expected 1 reload after 45s orphaned _main_raw state, got %d", reloads)
+	}
+}

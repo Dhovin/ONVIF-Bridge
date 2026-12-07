@@ -199,6 +199,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		DataDir:       dir,
 		Go2RTCAPIPort: 1984,
 	}, slog.Default())
+	mgr.nvencProbeFn = func(context.Context) (bool, string) { return false, "no gpu" }
 	st := config.State{
 		Settings: config.Settings{Go2RTCRTSPPort: 8554},
 		Cameras:  []config.Camera{nestCam},
@@ -215,7 +216,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if strings.Contains(yamlStr, "-tune:v zerolatency") {
 		t.Fatalf("expected go2rtc.yaml NOT to contain -tune:v zerolatency, got:\n%s", yamlStr)
 	}
-	for _, want := range []string{"+genpts+discardcorrupt", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
+	for _, want := range []string{"-use_wallclock_as_timestamps 1", "+discardcorrupt+nobuffer", "-fps_mode passthrough", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
 		if !strings.Contains(yamlStr, want) {
 			t.Fatalf("expected go2rtc.yaml ffmpeg/log config to contain %q, got:\n%s", want, yamlStr)
 		}
@@ -240,5 +241,78 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		if !strings.Contains(string(raw3), want) {
 			t.Fatalf("expected debug go2rtc.yaml to contain %q, got:\n%s", want, string(raw3))
 		}
+	}
+}
+
+func TestHardwareAccelSelection(t *testing.T) {
+	newMgr := func(avail bool, errMsg string) *Manager {
+		m := NewManager(config.BootstrapConfig{
+			DataDir:       t.TempDir(),
+			Go2RTCAPIPort: 1984,
+		}, slog.Default())
+		m.nvencProbeFn = func(context.Context) (bool, string) { return avail, errMsg }
+		return m
+	}
+
+	// 1. auto + NVENC available -> uses h264_nvenc and reports Active == "nvenc".
+	m1 := newMgr(true, "")
+	hw1 := m1.HardwareStatus(config.HWAccelAuto)
+	if hw1.Active != config.HWAccelNVENC || !hw1.NVENCAvailable {
+		t.Fatalf("expected Active=nvenc when auto+available, got %+v", hw1)
+	}
+	cfg1, _, err := m1.SyncConfig(config.State{Settings: config.Settings{Go2RTCRTSPPort: 8554, HWAccel: config.HWAccelAuto}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := os.ReadFile(cfg1)
+	for _, want := range []string{"h264_nvenc", "-tune:v ll", "-fps_mode passthrough", "-bf 0"} {
+		if !strings.Contains(string(b1), want) {
+			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
+		}
+	}
+
+	// 2. auto + NVENC unavailable -> falls back to libx264, Active == "cpu".
+	m2 := newMgr(false, "no nvidia device")
+	hw2 := m2.HardwareStatus(config.HWAccelAuto)
+	if hw2.Active != config.HWAccelCPU || hw2.NVENCAvailable {
+		t.Fatalf("expected Active=cpu when auto+unavailable, got %+v", hw2)
+	}
+	cfg2, _, err := m2.SyncConfig(config.State{Settings: config.Settings{Go2RTCRTSPPort: 8554, HWAccel: config.HWAccelAuto}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := os.ReadFile(cfg2)
+	if !strings.Contains(string(b2), "libx264") || strings.Contains(string(b2), "h264_nvenc") {
+		t.Fatalf("expected libx264 fallback, got:\n%s", string(b2))
+	}
+
+	// 3. cpu + NVENC available -> forces libx264, Active == "cpu".
+	m3 := newMgr(true, "")
+	hw3 := m3.HardwareStatus(config.HWAccelCPU)
+	if hw3.Active != config.HWAccelCPU {
+		t.Fatalf("expected Active=cpu when hw_accel=cpu, got %+v", hw3)
+	}
+	cfg3, _, err := m3.SyncConfig(config.State{Settings: config.Settings{Go2RTCRTSPPort: 8554, HWAccel: config.HWAccelCPU}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3, _ := os.ReadFile(cfg3)
+	if !strings.Contains(string(b3), "libx264") || strings.Contains(string(b3), "h264_nvenc") {
+		t.Fatalf("expected cpu override to use libx264, got:\n%s", string(b3))
+	}
+
+	// 4. nvenc forced -> uses h264_nvenc and reports Active == "nvenc".
+	m4 := newMgr(false, "probe skipped")
+	hw4 := m4.HardwareStatus(config.HWAccelNVENC)
+	if hw4.Active != config.HWAccelNVENC {
+		t.Fatalf("expected Active=nvenc when forced, got %+v", hw4)
+	}
+	cfg4, _, err := m4.SyncConfig(config.State{Settings: config.Settings{Go2RTCRTSPPort: 8554, HWAccel: config.HWAccelNVENC}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b4, _ := os.ReadFile(cfg4)
+	if !strings.Contains(string(b4), "h264_nvenc") {
+		t.Fatalf("expected forced nvenc to emit h264_nvenc, got:\n%s", string(b4))
 	}
 }

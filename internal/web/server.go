@@ -102,6 +102,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	healthy, running, g2rErr := s.go2rtc.Status(r.Context())
+	settings := s.store.Settings()
 	provs := make([]map[string]string, 0)
 	for _, p := range s.providers.List() {
 		provs = append(provs, map[string]string{
@@ -113,7 +114,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"go2rtc_healthy": healthy,
 		"go2rtc_running": running,
 		"go2rtc_error":   g2rErr,
-		"settings":       s.store.Settings(),
+		"hardware":       s.go2rtc.HardwareStatus(settings.HWAccel),
+		"settings":       settings,
 		"providers":      provs,
 	})
 }
@@ -133,13 +135,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		DefaultONVIFPass    string `json:"default_onvif_pass"`
 		WSDiscoveryDisabled *bool  `json:"ws_discovery_disabled"`
 		DebugMode           *bool  `json:"debug_mode"`
+		HWAccel             string `json:"hw_accel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 
-	prevDebug := s.store.Settings().DebugMode
+	prevSettings := s.store.Settings()
+	prevDebug := prevSettings.DebugMode
+	prevHW := config.NormalizeHWAccel(prevSettings.HWAccel)
 	updated, err := s.store.UpdateSettings(func(cur *config.Settings) error {
 		if strings.TrimSpace(in.AdvertiseIP) != "" {
 			cur.AdvertiseIP = strings.TrimSpace(in.AdvertiseIP)
@@ -168,6 +173,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		if in.DebugMode != nil {
 			cur.DebugMode = *in.DebugMode
 		}
+		if strings.TrimSpace(in.HWAccel) != "" {
+			cur.HWAccel = config.NormalizeHWAccel(in.HWAccel)
+		}
 		return nil
 	})
 	if err != nil {
@@ -175,14 +183,18 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	debugChanged := updated.DebugMode != prevDebug
+	hwChanged := config.NormalizeHWAccel(updated.HWAccel) != prevHW
 	if s.logMgr != nil {
 		s.logMgr.SetDebug(updated.DebugMode)
 	}
 	if debugChanged && s.logger != nil {
 		s.logger.Info("debug mode updated", "enabled", updated.DebugMode)
 	}
+	if hwChanged && s.logger != nil {
+		s.logger.Info("hardware acceleration updated", "hw_accel", updated.HWAccel)
+	}
 	_ = s.onvifMgr.Reconcile(r.Context())
-	if debugChanged && s.go2rtc != nil {
+	if (debugChanged || hwChanged) && s.go2rtc != nil {
 		_ = s.go2rtc.Reload(r.Context(), s.store.Snapshot())
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -892,6 +904,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"streams_err":  streamsErrMsg,
 			"stream_count": len(rawStreams),
 		},
+		"hardware":    s.go2rtc.HardwareStatus(settings.HWAccel),
 		"settings":    redactedSettings,
 		"accounts":    accsOut,
 		"cameras":     camsOut,

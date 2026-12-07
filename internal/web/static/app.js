@@ -236,6 +236,7 @@ function fillSettings(s) {
   $("setOnvifPass").value = s.default_onvif_pass || "onvif1234";
   $("setWsDiscovery").checked = !s.ws_discovery_disabled;
   $("setDebugMode").checked = !!s.debug_mode;
+  if ($("setHwAccel")) $("setHwAccel").value = s.hw_accel || "auto";
   if ($("diagDebugToggle")) $("diagDebugToggle").checked = !!s.debug_mode;
 }
 
@@ -689,6 +690,7 @@ $("settingsForm").addEventListener("submit", async (e) => {
         default_onvif_pass: $("setOnvifPass").value.trim(),
         ws_discovery_disabled: !$("setWsDiscovery").checked,
         debug_mode: $("setDebugMode").checked,
+        hw_accel: $("setHwAccel") ? $("setHwAccel").value : "auto",
       }),
     });
     toast("Settings saved & cameras reconciled");
@@ -736,6 +738,18 @@ async function loadDiagnostics() {
     diagCache = diag;
     if ($("diagDebugToggle")) $("diagDebugToggle").checked = !!diag.debug_mode;
     if ($("setDebugMode")) $("setDebugMode").checked = !!diag.debug_mode;
+    if ($("diagHardwareBadge")) {
+      const hw = diag.hardware;
+      if (hw && hw.active === "nvenc") {
+        $("diagHardwareBadge").className = hw.nvenc_available ? "badge ok" : "badge warn";
+        $("diagHardwareBadge").textContent = hw.nvenc_available ? "Encoder: NVIDIA NVENC GPU" : "Encoder: NVENC (probe failed)";
+      } else if (hw) {
+        $("diagHardwareBadge").className = "badge";
+        $("diagHardwareBadge").textContent = "Encoder: CPU libx264";
+      } else {
+        $("diagHardwareBadge").textContent = "";
+      }
+    }
 
     const cams = diag.cameras || [];
     if (!cams.length) {

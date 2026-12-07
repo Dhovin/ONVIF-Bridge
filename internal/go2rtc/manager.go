@@ -37,6 +37,14 @@ type go2rtcConfig struct {
 	Streams map[string]string            `yaml:"streams,omitempty"`
 }
 
+// HardwareStatus reports configured and active FFmpeg hardware transcoding capabilities.
+type HardwareStatus struct {
+	Configured     string `json:"configured"`
+	Active         string `json:"active"`
+	NVENCAvailable bool   `json:"nvenc_available"`
+	NVENCError     string `json:"nvenc_error,omitempty"`
+}
+
 // Manager supervises the embedded go2rtc binary (or connects to an external one).
 type Manager struct {
 	boot   config.BootstrapConfig
@@ -54,6 +62,63 @@ type Manager struct {
 	lastConfigYAML []byte
 	stdout         io.Writer
 	stderr         io.Writer
+
+	nvencOnce    sync.Once
+	nvencAvail   bool
+	nvencErr     string
+	nvencProbeFn func(ctx context.Context) (bool, string)
+}
+
+func (m *Manager) probeNVENC() (bool, string) {
+	m.nvencOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if m.nvencProbeFn != nil {
+			m.nvencAvail, m.nvencErr = m.nvencProbeFn(ctx)
+			return
+		}
+		m.nvencAvail, m.nvencErr = runNVENCSmokeTest(ctx)
+	})
+	return m.nvencAvail, m.nvencErr
+}
+
+func runNVENCSmokeTest(ctx context.Context) (bool, string) {
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=256x256:r=1",
+		"-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return false, msg
+	}
+	return true, ""
+}
+
+// HardwareStatus returns the resolved hardware acceleration status for configured ("auto", "nvenc", or "cpu").
+func (m *Manager) HardwareStatus(configured string) HardwareStatus {
+	cfgMode := config.NormalizeHWAccel(configured)
+	avail, errMsg := m.probeNVENC()
+	active := config.HWAccelCPU
+	switch cfgMode {
+	case config.HWAccelNVENC:
+		active = config.HWAccelNVENC
+	case config.HWAccelAuto:
+		if avail {
+			active = config.HWAccelNVENC
+		}
+	}
+	return HardwareStatus{
+		Configured:     cfgMode,
+		Active:         active,
+		NVENCAvailable: avail,
+		NVENCError:     errMsg,
+	}
 }
 
 // SetOutputWriters sets optional stdout/stderr writers for the supervised go2rtc child process.
@@ -102,9 +167,14 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 		cfg.Log["level"] = "debug"
 		cfg.Log["webrtc"] = "trace"
 	}
+	hw := m.HardwareStatus(st.Settings.HWAccel)
+	h264Args := "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -bf 0 -fps_mode passthrough -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"
+	if hw.Active == config.HWAccelNVENC {
+		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode passthrough -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v vbr -no-scenecut 1 -forced-idr 1 -zerolatency 1 -pix_fmt:v yuv420p"
+	}
 	cfg.FFmpeg = map[string]string{
-		"rtsp": "-fflags +genpts+discardcorrupt -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
-		"h264": "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -bf 0 -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1",
+		"rtsp": "-use_wallclock_as_timestamps 1 -fflags +discardcorrupt+nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
+		"h264": h264Args,
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)
@@ -173,6 +243,15 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 // Start launches and supervises go2rtc until ctx is cancelled.
 // If GO2RTC_URL is configured or the binary is absent, it operates in external mode without failing.
 func (m *Manager) Start(ctx context.Context, initialState config.State) error {
+	hw := m.HardwareStatus(initialState.Settings.HWAccel)
+	if m.logger != nil {
+		m.logger.Info("FFmpeg H.264 transcode mode resolved",
+			"configured", hw.Configured,
+			"active", hw.Active,
+			"nvenc_available", hw.NVENCAvailable,
+			"nvenc_error", hw.NVENCError,
+		)
+	}
 	cfgPath, err := m.WriteConfig(initialState)
 	if err != nil {
 		return err

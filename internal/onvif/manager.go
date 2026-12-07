@@ -319,12 +319,13 @@ func (m *Manager) checkStalledStreams(ctx context.Context, statusMap map[string]
 		mainName := cam.Slug + "_main"
 		monitoredName := mainName
 		stStat := statusMap[mainName]
-		if rawStat, hasRaw := statusMap[rawName]; hasRaw {
+		rawStat, hasRaw := statusMap[rawName]
+		if hasRaw {
 			monitoredName = rawName
 			stStat = rawStat
 		}
 
-		consumerCount := len(statusMap[mainName].Consumers) + len(statusMap[rawName].Consumers)
+		consumerCount := len(statusMap[mainName].Consumers) + len(rawStat.Consumers)
 
 		var webrtcProd *go2rtc.StreamProducer
 		for i := range stStat.Producers {
@@ -334,9 +335,21 @@ func (m *Manager) checkStalledStreams(ctx context.Context, statusMap map[string]
 			}
 		}
 
-		if consumerCount == 0 || webrtcProd == nil {
+		if consumerCount == 0 {
 			delete(m.streamWatch, cam.ID)
 			continue
+		}
+		if webrtcProd == nil {
+			if hasRaw && len(statusMap[mainName].Consumers) > 0 && len(rawStat.Consumers) == 0 {
+				orphaned := go2rtc.StreamProducer{
+					ID:         -1,
+					FormatName: "ffmpeg/orphaned",
+				}
+				webrtcProd = &orphaned
+			} else {
+				delete(m.streamWatch, cam.ID)
+				continue
+			}
 		}
 
 		prev, exists := m.streamWatch[cam.ID]
