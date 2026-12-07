@@ -965,6 +965,7 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 		"provider":             cam.Provider,
 		"model":                cam.Model,
 		"stream_backend":       cam.Metadata["stream_backend"],
+		"supported_protocols":  cam.Metadata["supported_protocols"],
 		"main_stream_redacted": logging.RedactURL(cam.MainStreamURL),
 	}
 

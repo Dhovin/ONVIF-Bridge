@@ -377,11 +377,16 @@ func (c *Client) ListCameras(ctx context.Context, accessToken, projectID string)
 				}
 			}
 		}
+		// Prefer Google's generated RTSP URL when the device offers it: RTSP streams
+		// carry regular keyframes and in-band parameter sets, so NVRs (and late-joining
+		// decoders) can start at any time. Nest WebRTC sends keyframes rarely and Opus
+		// audio, which UniFi Protect cannot use. A device usually supports only one of
+		// the two (legacy cameras: RTSP in the Nest app, WebRTC in the Google Home app).
 		preferred := ""
-		if hasWebRTC {
-			preferred = "WEB_RTC"
-		} else if hasRTSP {
+		if hasRTSP {
 			preferred = "RTSP"
+		} else if hasWebRTC {
+			preferred = "WEB_RTC"
 		}
 
 		online := true
