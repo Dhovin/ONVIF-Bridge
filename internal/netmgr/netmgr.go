@@ -73,8 +73,12 @@ func (m *Manager) provisionMacvlan(ctx context.Context, cam config.Camera, setti
 
 	m.Release(cam.ID)
 
-	if err := ensureMacvlanInterface(settings.MacvlanParent, ifaceName, cam.AssignedIP, cam.VirtualMAC); err != nil {
+	warnings, err := ensureMacvlanInterface(settings.MacvlanParent, ifaceName, cam.AssignedIP, cam.VirtualMAC)
+	if err != nil {
 		return CameraEndpoint{}, fmt.Errorf("macvlan interface setup failed for %s: %w", cam.Name, err)
+	}
+	for _, w := range warnings {
+		m.logger.Warn("macvlan camera network", "camera", cam.Name, "warning", w)
 	}
 
 	proxyCtx, cancel := context.WithCancel(ctx)
