@@ -252,7 +252,7 @@ func TestDiscoverTokenRefreshOn401(t *testing.T) {
 	}
 }
 
-func TestPreferredProtocolPrefersRTSP(t *testing.T) {
+func TestPreferredProtocolFollowsGoogleRule(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"devices": []map[string]any{
@@ -287,7 +287,8 @@ func TestPreferredProtocolPrefersRTSP(t *testing.T) {
 	for _, d := range devs {
 		got[d.DeviceID] = d.PreferredProtocol
 	}
-	if got["both"] != "RTSP" || got["webrtc"] != "WEB_RTC" {
+	// Listing WEB_RTC means only WEB_RTC commands work, even if RTSP is listed too.
+	if got["both"] != "WEB_RTC" || got["webrtc"] != "WEB_RTC" {
 		t.Fatalf("unexpected preferred protocols: %+v", got)
 	}
 }
