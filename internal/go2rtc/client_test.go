@@ -212,16 +212,33 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
 	}
 	yamlStr := string(raw)
-	for _, want := range []string{"+genpts+discardcorrupt", "-g 30", "-profile:v main", "repeat-headers=1"} {
+	if strings.Contains(yamlStr, "-tune:v zerolatency") {
+		t.Fatalf("expected go2rtc.yaml NOT to contain -tune:v zerolatency, got:\n%s", yamlStr)
+	}
+	for _, want := range []string{"+genpts+discardcorrupt", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
 		if !strings.Contains(yamlStr, want) {
-			t.Fatalf("expected go2rtc.yaml ffmpeg config to contain %q, got:\n%s", want, yamlStr)
+			t.Fatalf("expected go2rtc.yaml ffmpeg/log config to contain %q, got:\n%s", want, yamlStr)
 		}
+	}
+	if strings.Contains(yamlStr, "webrtc: trace") {
+		t.Fatalf("expected webrtc: trace to be absent when DebugMode is false, got:\n%s", yamlStr)
 	}
 	if _, changed2, err := mgr.SyncConfig(st); err != nil || changed2 {
 		t.Fatalf("expected identical second SyncConfig changed=false, got changed=%v err=%v", changed2, err)
 	}
 	st.Cameras[0].AudioEnabled = false
-	if _, changed3, err := mgr.SyncConfig(st); err != nil || !changed3 {
+	st.Settings.DebugMode = true
+	cfgPath3, changed3, err := mgr.SyncConfig(st)
+	if err != nil || !changed3 {
 		t.Fatalf("expected modified third SyncConfig changed=true, got changed=%v err=%v", changed3, err)
+	}
+	raw3, rerr := os.ReadFile(cfgPath3)
+	if rerr != nil {
+		t.Fatalf("read debug go2rtc.yaml: %v", rerr)
+	}
+	for _, want := range []string{"level: debug", "webrtc: trace"} {
+		if !strings.Contains(string(raw3), want) {
+			t.Fatalf("expected debug go2rtc.yaml to contain %q, got:\n%s", want, string(raw3))
+		}
 	}
 }

@@ -87,6 +87,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/cameras/{id}", s.handleDeleteCamera)
 	s.mux.HandleFunc("POST /api/cameras/{id}/selftest", s.handleCameraSelfTest)
 	s.mux.HandleFunc("POST /api/cameras/{id}/probe-stream", s.handleCameraProbeStream)
+	s.mux.HandleFunc("POST /api/cameras/{id}/reconnect", s.handleCameraReconnect)
 	s.mux.HandleFunc("GET /api/cameras/{id}/snapshot", s.handleCameraSnapshot)
 
 	sub, err := fs.Sub(staticFS, "static")
@@ -806,6 +807,16 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		var remoteAddr string
+		firstNonEmptyRemote := func(producers []go2rtc.StreamProducer) string {
+			for _, p := range producers {
+				if addr := strings.TrimSpace(p.RemoteAddr); addr != "" {
+					return addr
+				}
+			}
+			return ""
+		}
+
 		for _, p := range mainStat.Producers {
 			bytesRecv += p.BytesRecv
 			bytesSend += p.BytesSend
@@ -813,6 +824,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		collectMedias(mainStat.Producers)
 
 		if rawStat, hasRaw := rawStreams[mainName+"_raw"]; hasRaw {
+			remoteAddr = firstNonEmptyRemote(rawStat.Producers)
 			if bytesRecv == 0 {
 				for _, p := range rawStat.Producers {
 					bytesRecv += p.BytesRecv
@@ -826,6 +838,9 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			if len(medias) == 0 {
 				collectMedias(rawStat.Producers)
 			}
+		}
+		if remoteAddr == "" {
+			remoteAddr = firstNonEmptyRemote(mainStat.Producers)
 		}
 
 		camsOut = append(camsOut, map[string]any{
@@ -846,6 +861,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"rtsp_main_url":        rt.RTSPMainURL,
 			"discovery_hidden":     c.DiscoveryHidden,
 			"adopted_by":           c.AdoptedBy,
+			"remote_addr":          remoteAddr,
 			"main_producers":       len(mainStat.Producers),
 			"main_consumers":       len(mainStat.Consumers),
 			"sub_consumers":        len(subStat.Consumers),
@@ -1020,6 +1036,27 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCameraReconnect(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cam, err := s.store.GetCamera(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "camera not found")
+		return
+	}
+	if s.logger != nil {
+		s.logger.Info("manual stream reconnect requested", "camera", cam.Name, "slug", cam.Slug)
+	}
+	if err := s.go2rtc.Reload(r.Context(), s.store.Snapshot()); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "reloaded",
+		"camera_id": cam.ID,
+		"slug":      cam.Slug,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

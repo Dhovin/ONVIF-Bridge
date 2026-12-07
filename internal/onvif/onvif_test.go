@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
+	"github.com/onvif-bridge/onvif-bridge/internal/go2rtc"
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
+	"github.com/onvif-bridge/onvif-bridge/internal/store"
 )
 
 type fakeSnapshotFetcher struct{}
@@ -541,5 +545,212 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 	}
 	if !strings.Contains(wyzeProfs, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>16000</tt:SampleRate>") {
 		t.Fatalf("expected AAC 16000 on derived profile_2 for Wyze KVS, got:\n%s", wyzeProfs)
+	}
+}
+
+func TestStalledWebRTCWatchdog(t *testing.T) {
+	st, err := store.New(t.TempDir(), config.BootstrapConfig{
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	wyzeCam, err := st.AddCamera(config.Camera{
+		Name:          "Back Yard Cam",
+		Slug:          "back_yard_cam",
+		Provider:      "wyze",
+		MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("AddCamera wyze failed: %v", err)
+	}
+	_, err = st.AddCamera(config.Camera{
+		Name:          "Front Yard RTSP",
+		Slug:          "front_yard_rtsp",
+		Provider:      "rtsp",
+		MainStreamURL: "rtsp://192.168.1.90/stream1",
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("AddCamera rtsp failed: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(st, nil, nil, logger)
+
+	current := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return current }
+
+	reloads := 0
+	mgr.reloadFn = func(_ context.Context, _ config.State) error {
+		reloads++
+		return nil
+	}
+
+	activeCons := []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "192.168.10.1:40000"}}
+
+	// 1. Advancing bytes_recv must never trigger a reload.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "webrtc/wyze", BytesRecv: 1000}},
+			Consumers: activeCons,
+		},
+	})
+	current = current.Add(30 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "webrtc/wyze", BytesRecv: 2000}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 0 {
+		t.Fatalf("expected 0 reloads while bytes advance, got %d", reloads)
+	}
+
+	// 2. Non-WebRTC (rtsp) stalled at 0 bytes and idle WebRTC stream (consumers == 0) never trigger reload.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 2, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: nil,
+		},
+		"front_yard_rtsp_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 3, FormatName: "rtsp", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	current = current.Add(120 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 2, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: nil,
+		},
+		"front_yard_rtsp_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 3, FormatName: "rtsp", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 0 {
+		t.Fatalf("expected 0 reloads for idle WebRTC or non-WebRTC RTSP stream, got %d", reloads)
+	}
+
+	// 3. bytes_recv == 0 with active consumer triggers reload once >= 45s elapses.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	current = current.Add(40 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 0 {
+		t.Fatalf("expected 0 reloads at 40s (<45s threshold), got %d", reloads)
+	}
+	current = current.Add(5 * time.Second) // 45s total
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 1 {
+		t.Fatalf("expected 1 reload at 45s zero-byte stall, got %d", reloads)
+	}
+
+	// 4. Exponential backoff: 2m cooldown after reload #1 suppresses re-trigger before 2m elapses.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 11, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	current = current.Add(90 * time.Second) // >=45s stall, but only 1.5m since reload #1 (<2m cooldown)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 11, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 1 {
+		t.Fatalf("expected 2m cooldown to suppress reload at +90s, got %d reloads", reloads)
+	}
+	current = current.Add(30 * time.Second) // +2m since reload #1 -> allowed, sets next cooldown to 5m
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 11, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 2 {
+		t.Fatalf("expected reload #2 after 2m cooldown, got %d reloads", reloads)
+	}
+
+	// Verify 5m cooldown suppresses trigger at +3m after reload #2.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 12, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	current = current.Add(3 * time.Minute)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 12, FormatName: "webrtc/wyze", BytesRecv: 0}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 2 {
+		t.Fatalf("expected 5m cooldown to suppress reload #3 at +3m, got %d reloads", reloads)
+	}
+
+	// Wait through 5m cooldown, and also verify frozen non-zero bytes_recv triggers only once >= 90s elapses
+	// and backoff resets after healthy byte progress.
+	current = current.Add(2 * time.Minute) // now +5m past reload #2
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 500}},
+			Consumers: activeCons,
+		},
+	})
+	// Advancing bytes resets cooldown index back to 0.
+	current = current.Add(5 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
+			Consumers: activeCons,
+		},
+	})
+	if mgr.watchdogCooldownIdx != 0 {
+		t.Fatalf("expected healthy progress to reset watchdogCooldownIdx to 0, got %d", mgr.watchdogCooldownIdx)
+	}
+
+	// Freeze non-zero bytes_recv: must NOT fire at 60s, MUST fire at 90s.
+	current = current.Add(60 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 2 {
+		t.Fatalf("expected 0 reloads at 60s frozen non-zero bytes (<90s), got %d", reloads)
+	}
+	current = current.Add(30 * time.Second) // 90s frozen at 5000 bytes
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"back_yard_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
+			Consumers: activeCons,
+		},
+	})
+	if reloads != 3 {
+		t.Fatalf("expected reload #3 at 90s frozen non-zero bytes for camera %s, got %d", wyzeCam.ID, reloads)
+	}
+	if mgr.watchdogCooldownIdx != 1 {
+		t.Fatalf("expected backoff to restart from step 0 -> idx 1 after reset, got %d", mgr.watchdogCooldownIdx)
 	}
 }

@@ -31,10 +31,7 @@ type go2rtcConfig struct {
 	RTSP struct {
 		Listen string `yaml:"listen"`
 	} `yaml:"rtsp"`
-	Log struct {
-		Format string `yaml:"format"`
-		Level  string `yaml:"level"`
-	} `yaml:"log"`
+	Log     map[string]string            `yaml:"log"`
 	FFmpeg  map[string]string            `yaml:"ffmpeg,omitempty"`
 	Wyze    map[string]wyzeAccountConfig `yaml:"wyze,omitempty"`
 	Streams map[string]string            `yaml:"streams,omitempty"`
@@ -97,14 +94,17 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	var cfg go2rtcConfig
 	cfg.API.Listen = fmt.Sprintf("127.0.0.1:%d", m.boot.Go2RTCAPIPort)
 	cfg.RTSP.Listen = fmt.Sprintf(":%d", st.Settings.Go2RTCRTSPPort)
-	cfg.Log.Format = "text"
-	cfg.Log.Level = "info"
+	cfg.Log = map[string]string{
+		"format": "text",
+		"level":  "info",
+	}
 	if st.Settings.DebugMode {
-		cfg.Log.Level = "debug"
+		cfg.Log["level"] = "debug"
+		cfg.Log["webrtc"] = "trace"
 	}
 	cfg.FFmpeg = map[string]string{
 		"rtsp": "-fflags +genpts+discardcorrupt -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
-		"h264": "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -profile:v main -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -x264-params repeat-headers=1",
+		"h264": "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -bf 0 -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1",
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)
