@@ -322,10 +322,13 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		}
 		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH, "512k")
 	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
+		// Always derive the low-res stream from the finished _main stream, never from
+		// _main_raw. Reading _main_raw would put a second decoder on the upstream
+		// connection; sources such as Google Nest WebRTC send keyframes rarely, so a
+		// decoder that joins mid-GOP outputs gray frames. _main always starts on a
+		// keyframe (transcoded) or is the upstream itself (passthrough), so only one
+		// consumer ever reads the upstream source.
 		subInputRef := cam.Slug + "_main"
-		if _, hasMainRaw := out[cam.Slug+"_main_raw"]; hasMainRaw {
-			subInputRef = cam.Slug + "_main_raw"
-		}
 		subTargetH := cam.SubHeight
 		if subTargetH <= 0 || subTargetH > 720 {
 			subTargetH = 360

@@ -122,8 +122,8 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
-		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
+		t.Fatalf("expected derived low-res _sub from _main, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
 		t.Fatalf("expected Nest transcoded camera to require YAML reload")
