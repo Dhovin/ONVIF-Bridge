@@ -563,6 +563,9 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := patch["discovery_hidden"].(bool); ok {
 			c.DiscoveryHidden = v
+			if !v {
+				c.AdoptedBy = ""
+			}
 		}
 		if v, ok := patch["audio_enabled"].(bool); ok {
 			c.AudioEnabled = v

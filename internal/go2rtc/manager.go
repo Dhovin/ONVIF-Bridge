@@ -98,6 +98,10 @@ func (m *Manager) WriteConfig(st config.State) (string, error) {
 		cfg.Wyze = wyzeMap
 	}
 
+	rtspPort := st.Settings.Go2RTCRTSPPort
+	if rtspPort <= 0 {
+		rtspPort = 8554
+	}
 	streams := make(map[string]string)
 	for _, cam := range st.Cameras {
 		if !cam.Enabled {
@@ -108,6 +112,8 @@ func (m *Manager) WriteConfig(st config.State) (string, error) {
 		}
 		if cam.SubStreamURL != "" {
 			streams[cam.Slug+"_sub"] = BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
+		} else if cam.MainStreamURL != "" {
+			streams[cam.Slug+"_sub"] = fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
 		}
 	}
 	if len(streams) > 0 {

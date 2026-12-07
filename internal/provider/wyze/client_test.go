@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
 )
 
 func TestTripleMD5(t *testing.T) {
@@ -573,5 +575,54 @@ func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
 	}
 	if sig.SignalingURL != "wss://kvs.example.com/ok" || sig.Result != "ok" {
 		t.Fatalf("unexpected signaling response: %+v", sig)
+	}
+}
+
+func TestMigrateLegacyCamera(t *testing.T) {
+	legacy := config.Camera{
+		ID:               "cam-1",
+		Provider:         "wyze",
+		ProviderDeviceID: "80:48:2C:28:CE:69",
+		Name:             "Back Yard Cam",
+		Model:            "HL_CAM4",
+		MainStreamURL:    "wyze://10.1.20.46?uid=UID1&enr=ENR1&subtype=hd",
+		SubStreamURL:     "wyze://10.1.20.46?uid=UID1&enr=ENR1&subtype=sd",
+		Width:            1920,
+		Height:           1080,
+		DiscoveryHidden:  false,
+	}
+
+	// Default account migrates legacy wyze:// -> native KVS WebRTC on port 8100 + 2560x1440.
+	migrated, changed := MigrateLegacyCamera(legacy, map[string]string{}, 8100)
+	if !changed {
+		t.Fatalf("expected legacy wyze:// camera to be migrated")
+	}
+	wantURL := "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze"
+	if migrated.MainStreamURL != wantURL || migrated.SubStreamURL != "" || migrated.Width != 2560 || migrated.Height != 1440 {
+		t.Fatalf("unexpected migrated camera: %+v", migrated)
+	}
+	if migrated.Metadata["stream_backend"] != "native-kvs" {
+		t.Fatalf("expected native-kvs metadata, got %+v", migrated.Metadata)
+	}
+
+	// Explicit p2p mode or external bridge_url prevents auto-migration.
+	if _, ch := MigrateLegacyCamera(legacy, map[string]string{"stream_mode": "p2p"}, 8100); ch {
+		t.Fatalf("expected stream_mode=p2p to skip auto-migration")
+	}
+	if _, ch := MigrateLegacyCamera(legacy, map[string]string{"bridge_url": "http://wyze-bridge:5000"}, 8100); ch {
+		t.Fatalf("expected bridge_url to skip auto-migration")
+	}
+
+	// Legacy WYZEC1 without WebRTC stays on P2P.
+	v1 := legacy
+	v1.Model = "WYZEC1"
+	if _, ch := MigrateLegacyCamera(v1, map[string]string{}, 8100); ch {
+		t.Fatalf("expected WYZEC1 to remain on wyze:// P2P")
+	}
+
+	// Existing native KVS camera updates its port when WEB_PORT changes.
+	migrated2, changed2 := MigrateLegacyCamera(migrated, map[string]string{}, 8080)
+	if !changed2 || migrated2.MainStreamURL != "webrtc:http://127.0.0.1:8080/api/wyze/signaling/80482C28CE69?kvs#format=wyze" {
+		t.Fatalf("expected native-kvs port update, changed=%v cam=%+v", changed2, migrated2)
 	}
 }

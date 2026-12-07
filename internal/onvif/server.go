@@ -137,6 +137,15 @@ func isLoopbackRemote(remoteAddr string) (string, bool) {
 	return host, strings.EqualFold(host, "localhost")
 }
 
+func (s *VirtualCameraServer) notifyAdoptedIfRemote(cam config.Camera, r *http.Request) {
+	if s.OnClientAdopted == nil || cam.DiscoveryHidden || r.Header.Get("X-ONVIF-Bridge-SelfTest") != "" {
+		return
+	}
+	if remoteIP, isLoop := isLoopbackRemote(r.RemoteAddr); !isLoop && remoteIP != "" {
+		go s.OnClientAdopted(cam.ID, remoteIP)
+	}
+}
+
 func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -172,14 +181,8 @@ func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(respXML))
 
-	if status == http.StatusOK &&
-		s.OnClientAdopted != nil &&
-		!cam.DiscoveryHidden &&
-		r.Header.Get("X-ONVIF-Bridge-SelfTest") == "" &&
-		(action == "GetStreamUri" || action == "GetSnapshotUri" || action == "GetProfiles") {
-		if remoteIP, isLoop := isLoopbackRemote(r.RemoteAddr); !isLoop {
-			go s.OnClientAdopted(cam.ID, remoteIP)
-		}
+	if status == http.StatusOK && action != "GetSystemDateAndTime" {
+		s.notifyAdoptedIfRemote(cam, r)
 	}
 }
 
@@ -261,6 +264,7 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	s.notifyAdoptedIfRemote(cam, r)
 
 	if s.Fetcher == nil {
 		http.Error(w, "snapshot fetcher unavailable", http.StatusServiceUnavailable)
@@ -273,7 +277,7 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 		streamName = cam.Slug + "_sub"
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
 	jpegBytes, err := s.Fetcher.GetSnapshot(ctx, streamName)

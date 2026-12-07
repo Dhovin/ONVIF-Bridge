@@ -28,12 +28,20 @@ type Client struct {
 	frameCache map[string]cachedFrame
 }
 
+// StreamConsumer describes one active client consuming a go2rtc stream.
+type StreamConsumer struct {
+	FormatName string `json:"format_name"`
+	Protocol   string `json:"protocol"`
+	RemoteAddr string `json:"remote_addr"`
+	UserAgent  string `json:"user_agent"`
+}
+
 // NewClient creates a go2rtc API client targeting baseURL (e.g. http://127.0.0.1:1984).
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
-			Timeout: 18 * time.Second,
+			Timeout: 22 * time.Second,
 		},
 		frameCache: make(map[string]cachedFrame),
 	}
@@ -82,6 +90,35 @@ func (c *Client) GetStreams(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
+// ListStreamConsumers queries /api/streams and returns active consumers keyed by stream name.
+func (c *Client) ListStreamConsumers(ctx context.Context) (map[string][]StreamConsumer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/streams", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("go2rtc /api/streams returned %d", resp.StatusCode)
+	}
+	var raw map[string]struct {
+		Consumers []StreamConsumer `json:"consumers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]StreamConsumer, len(raw))
+	for name, info := range raw {
+		if len(info.Consumers) > 0 {
+			out[name] = info.Consumers
+		}
+	}
+	return out, nil
+}
+
 // PutStream registers or updates a stream in go2rtc via PUT /api/streams.
 func (c *Client) PutStream(ctx context.Context, name, src string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(src) == "" {
@@ -104,12 +141,12 @@ func (c *Client) PutStream(ctx context.Context, name, src string) error {
 	return nil
 }
 
-// DeleteStream unregisters a stream from go2rtc via DELETE /api/streams.
+// DeleteStream unregisters a stream from go2rtc via DELETE /api/streams?src=<name>.
 func (c *Client) DeleteStream(ctx context.Context, name string) error {
 	if strings.TrimSpace(name) == "" {
 		return nil
 	}
-	u := fmt.Sprintf("%s/api/streams?name=%s", c.baseURL, url.QueryEscape(name))
+	u := fmt.Sprintf("%s/api/streams?src=%s", c.baseURL, url.QueryEscape(name))
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
@@ -141,7 +178,9 @@ func BuildStreamSource(rawURL, codecMode string, audioEnabled bool) string {
 }
 
 // SyncCamera pushes main and sub streams for a camera into go2rtc.
-func (c *Client) SyncCamera(ctx context.Context, cam config.Camera) error {
+// When SubStreamURL is empty, a loopback RTSP alias to _main is registered for _sub
+// so previously adopted NVRs continue receiving video without opening a second upstream session.
+func (c *Client) SyncCamera(ctx context.Context, cam config.Camera, rtspPort int) error {
 	if !cam.Enabled {
 		return c.RemoveCamera(ctx, cam.Slug)
 	}
@@ -152,6 +191,14 @@ func (c *Client) SyncCamera(ctx context.Context, cam config.Camera) error {
 	if cam.SubStreamURL != "" {
 		subSrc := BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
 		if err := c.PutStream(ctx, cam.Slug+"_sub", subSrc); err != nil {
+			return err
+		}
+	} else if mainSrc != "" {
+		if rtspPort <= 0 {
+			rtspPort = 8554
+		}
+		aliasSrc := fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
+		if err := c.PutStream(ctx, cam.Slug+"_sub", aliasSrc); err != nil {
 			return err
 		}
 	} else {
@@ -168,7 +215,8 @@ func (c *Client) RemoveCamera(ctx context.Context, slug string) error {
 	return c.DeleteStream(ctx, slug+"_sub")
 }
 
-// GetSnapshot returns a JPEG frame for streamName using a short-lived cache
+// GetSnapshot returns a JPEG frame for streamName using a short-lived cache,
+// a single retry if go2rtc returns a transient 0-byte frame during cold start,
 // and last-known-good fallback if a live frame fetch temporarily fails.
 func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, error) {
 	c.mu.RLock()
@@ -178,35 +226,25 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 		return cached.data, nil
 	}
 
-	u := fmt.Sprintf("%s/api/frame.jpeg?src=%s", c.baseURL, url.QueryEscape(streamName))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		if ok && len(cached.data) > 0 {
-			return cached.data, nil
+	data, status, err := c.fetchFrameOnce(ctx, streamName)
+	if err == nil && status == http.StatusOK && len(data) == 0 && ctx.Err() == nil {
+		select {
+		case <-time.After(500 * time.Millisecond):
+			data, status, err = c.fetchFrameOnce(ctx, streamName)
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		if ok && len(cached.data) > 0 {
-			return cached.data, nil
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("frame.jpeg status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-	if err != nil || len(data) == 0 {
+	if err != nil {
 		if ok && len(cached.data) > 0 {
 			return cached.data, nil
 		}
-		if err != nil {
-			return nil, err
+		return nil, err
+	}
+	if len(data) == 0 {
+		if ok && len(cached.data) > 0 {
+			return cached.data, nil
 		}
 		return nil, fmt.Errorf("empty snapshot returned by go2rtc")
 	}
@@ -215,4 +253,28 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 	c.frameCache[streamName] = cachedFrame{data: data, fetchedAt: time.Now()}
 	c.mu.Unlock()
 	return data, nil
+}
+
+func (c *Client) fetchFrameOnce(ctx context.Context, streamName string) ([]byte, int, error) {
+	u := fmt.Sprintf("%s/api/frame.jpeg?src=%s", c.baseURL, url.QueryEscape(streamName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, resp.StatusCode, fmt.Errorf("frame.jpeg status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return data, resp.StatusCode, nil
 }

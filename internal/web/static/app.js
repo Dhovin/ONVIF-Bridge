@@ -91,7 +91,7 @@ function renderCameras(cams) {
         <div class="cam-badges">
           <span class="badge ${rt.running ? "ok" : "err"}">${rt.running ? "ONVIF Active" : "Stopped"}</span>
           <span class="badge">${esc(c.provider.toUpperCase())}</span>
-          ${c.discovery_hidden ? `<span class="badge">Adopted</span>` : ""}
+          ${c.discovery_hidden ? `<span class="badge ok">${c.adopted_by ? "Adopted &middot; " + esc(c.adopted_by) : "Adopted"}</span>` : ""}
         </div>
       </div>
       <div class="cam-body">
@@ -114,7 +114,7 @@ function renderCameras(cams) {
         <div class="cam-actions">
           <button class="btn sm primary" data-test="${c.id}">Test ONVIF</button>
           <button class="btn sm secondary" data-edit="${c.id}">Edit</button>
-          <button class="btn sm secondary" data-disc="${c.id}">${c.discovery_hidden ? "Re-advertise" : "Hide Discovery"}</button>
+          ${c.discovery_hidden ? `<button class="btn sm secondary" data-readvertise="${c.id}">Re-advertise</button>` : ""}
           <button class="btn sm danger" data-delcam="${c.id}">Delete</button>
         </div>
       </div>
@@ -150,16 +150,13 @@ function renderCameras(cams) {
     b.addEventListener("click", () => openEditModal(b.dataset.edit));
   });
 
-  grid.querySelectorAll("[data-disc]").forEach((b) => {
+  grid.querySelectorAll("[data-readvertise]").forEach((b) => {
     b.addEventListener("click", async () => {
-      const rt = camerasCache.find((x) => x.camera.id === b.dataset.disc);
-      if (!rt) return;
-      const nextHidden = !rt.camera.discovery_hidden;
-      await api(`/api/cameras/${rt.camera.id}`, {
+      await api(`/api/cameras/${b.dataset.readvertise}`, {
         method: "PUT",
-        body: JSON.stringify({ discovery_hidden: nextHidden }),
+        body: JSON.stringify({ discovery_hidden: false }),
       });
-      toast(nextHidden ? "WS-Discovery paused (Bye sent)" : "WS-Discovery re-advertised (Hello sent)");
+      toast("WS-Discovery re-advertised (Hello sent)");
       refreshAll();
     });
   });

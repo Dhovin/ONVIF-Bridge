@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 )
 
@@ -271,9 +272,8 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 				width, height = 2560, 1440
 			}
 		} else if streamMode != "p2p" && SupportsKVSWebRTC(d.ProductModel) {
-			cleanMAC := strings.ToUpper(strings.ReplaceAll(StripWhitespace(d.MAC), ":", ""))
 			backend = "native-kvs"
-			mainURL = fmt.Sprintf("webrtc:http://127.0.0.1:%d/api/wyze/signaling/%s?kvs#format=wyze", port, cleanMAC)
+			mainURL = NativeKVSStreamURL(port, d.MAC)
 			subURL = ""
 			if Is2KModel(d.ProductModel) {
 				width, height = 2560, 1440
@@ -309,6 +309,61 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 		})
 	}
 	return out, nil
+}
+
+// NativeKVSStreamURL returns the built-in go2rtc WebRTC KVS signaling source URI for a Wyze camera MAC.
+func NativeKVSStreamURL(webPort int, mac string) string {
+	if webPort <= 0 {
+		webPort = 8080
+	}
+	cleanMAC := strings.ToUpper(strings.ReplaceAll(StripWhitespace(mac), ":", ""))
+	return fmt.Sprintf("webrtc:http://127.0.0.1:%d/api/wyze/signaling/%s?kvs#format=wyze", webPort, cleanMAC)
+}
+
+// MigrateLegacyCamera upgrades saved wyze:// local P2P cameras to built-in KVS WebRTC
+// (unless the account opted into p2p mode or an external bridge_url) and keeps WEB_PORT synced.
+func MigrateLegacyCamera(cam config.Camera, accountCreds map[string]string, webPort int) (config.Camera, bool) {
+	if cam.Provider != "wyze" {
+		return cam, false
+	}
+	if effectiveBridgeURL(accountCreds) != "" || effectiveStreamMode(accountCreds) == "p2p" || !SupportsKVSWebRTC(cam.Model) {
+		return cam, false
+	}
+
+	rawMAC := strings.TrimSpace(cam.ProviderDeviceID)
+	if rawMAC == "" {
+		rawMAC = strings.TrimSpace(cam.SerialNumber)
+	}
+	cleanMAC := strings.ToUpper(strings.ReplaceAll(StripWhitespace(rawMAC), ":", ""))
+	if cleanMAC == "" {
+		return cam, false
+	}
+
+	wantURL := NativeKVSStreamURL(webPort, cleanMAC)
+	if strings.HasPrefix(cam.MainStreamURL, "wyze://") {
+		cam.MainStreamURL = wantURL
+		cam.SubStreamURL = ""
+		if Is2KModel(cam.Model) && (cam.Width < 2560 || cam.Height < 1440) {
+			cam.Width = 2560
+			cam.Height = 1440
+		}
+		meta := make(map[string]string, len(cam.Metadata)+1)
+		for k, v := range cam.Metadata {
+			meta[k] = v
+		}
+		meta["stream_backend"] = "native-kvs"
+		cam.Metadata = meta
+		return cam, true
+	}
+
+	if strings.HasPrefix(cam.MainStreamURL, "webrtc:http://127.0.0.1:") &&
+		strings.Contains(cam.MainStreamURL, "/api/wyze/signaling/") &&
+		cam.MainStreamURL != wantURL {
+		cam.MainStreamURL = wantURL
+		return cam, true
+	}
+
+	return cam, false
 }
 
 // GetKVSSignaling fetches AWS KVS WebRTC signaling data for mac, automatically refreshing

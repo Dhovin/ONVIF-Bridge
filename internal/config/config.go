@@ -84,6 +84,7 @@ type Camera struct {
 	Enabled          bool              `json:"enabled"`
 	Online           bool              `json:"online"`
 	DiscoveryHidden  bool              `json:"discovery_hidden,omitempty"`
+	AdoptedBy        string            `json:"adopted_by,omitempty"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 

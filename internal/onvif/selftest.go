@@ -39,7 +39,7 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 		TargetURL: deviceServiceURL,
 	}
 
-	httpClient := &http.Client{Timeout: 15 * time.Second}
+	httpClient := &http.Client{Timeout: 22 * time.Second}
 	parsedBase, err := url.Parse(deviceServiceURL)
 	if err != nil {
 		res.Passed = false
@@ -162,6 +162,7 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 			snapURI = su.String()
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, snapURI, nil)
+		req.Header.Set("X-ONVIF-Bridge-SelfTest", "1")
 		if username != "" || password != "" {
 			req.SetBasicAuth(username, password)
 		}

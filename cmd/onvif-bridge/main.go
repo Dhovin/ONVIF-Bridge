@@ -32,6 +32,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	migrateLegacyWyzeCameras(st, boot.WebPort, logger)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -80,4 +82,28 @@ func main() {
 	_ = httpSrv.Shutdown(shutdownCtx)
 	onvifMgr.Stop()
 	netMgr.ReleaseAll()
+}
+
+func migrateLegacyWyzeCameras(st *store.Store, webPort int, logger *slog.Logger) {
+	accsByID := make(map[string]map[string]string)
+	for _, acc := range st.ListAccounts() {
+		accsByID[acc.ID] = acc.Credentials
+	}
+	for _, cam := range st.ListCameras() {
+		if cam.Provider != "wyze" {
+			continue
+		}
+		migrated, changed := wyze.MigrateLegacyCamera(cam, accsByID[cam.AccountID], webPort)
+		if !changed {
+			continue
+		}
+		if _, err := st.UpdateCamera(cam.ID, func(c *config.Camera) error {
+			*c = migrated
+			return nil
+		}); err != nil {
+			logger.Warn("failed to migrate legacy Wyze camera", "camera", cam.Name, "error", err)
+			continue
+		}
+		logger.Info("migrated Wyze camera to built-in KVS WebRTC", "camera", migrated.Name, "model", migrated.Model)
+	}
 }

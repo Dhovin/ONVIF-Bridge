@@ -55,10 +55,15 @@ func NewManager(st *store.Store, g2r *go2rtc.Manager, nm *netmgr.Manager, logger
 	}
 }
 
-// Start launches WS-Discovery and reconciles all enabled cameras.
+// Start launches WS-Discovery, polls active RTSP consumers for adoption detection,
+// and reconciles all enabled cameras.
 func (m *Manager) Start(ctx context.Context) error {
 	go m.discovery.Start(ctx)
-	return m.Reconcile(ctx)
+	if err := m.Reconcile(ctx); err != nil {
+		return err
+	}
+	go m.watchActiveConsumers(ctx)
+	return nil
 }
 
 // Reconcile synchronizes running VirtualCameraServer instances, go2rtc streams,
@@ -100,7 +105,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			if err := m.go2rtc.Reload(ctx, st); err != nil {
 				m.logger.Warn("go2rtc reload failed", "camera", cam.Name, "error", err)
 			}
-		} else if err := m.go2rtc.Client().SyncCamera(ctx, cam); err != nil {
+		} else if err := m.go2rtc.Client().SyncCamera(ctx, cam, st.Settings.Go2RTCRTSPPort); err != nil {
 			m.logger.Warn("go2rtc stream sync failed", "camera", cam.Name, "error", err)
 		}
 
@@ -182,6 +187,48 @@ func (m *Manager) syncDiscoveryTargetsLocked(settings config.Settings) {
 	m.discovery.SetTargets(targets)
 }
 
+func (m *Manager) watchActiveConsumers(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.pollActiveConsumers(ctx)
+		}
+	}
+}
+
+func (m *Manager) pollActiveConsumers(ctx context.Context) {
+	pollCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	consumers, err := m.go2rtc.Client().ListStreamConsumers(pollCtx)
+	if err != nil || len(consumers) == 0 {
+		return
+	}
+
+	for _, cam := range m.store.ListCameras() {
+		if !cam.Enabled || cam.DiscoveryHidden {
+			continue
+		}
+		for _, streamName := range []string{cam.Slug + "_main", cam.Slug + "_sub"} {
+			detected := false
+			for _, cons := range consumers[streamName] {
+				if remoteIP, isLoop := isLoopbackRemote(cons.RemoteAddr); !isLoop && remoteIP != "" {
+					m.handleCameraAdopted(cam.ID, remoteIP)
+					detected = true
+					break
+				}
+			}
+			if detected {
+				break
+			}
+		}
+	}
+}
+
 func (m *Manager) handleCameraAdopted(cameraID, remoteIP string) {
 	cam, err := m.store.GetCamera(cameraID)
 	if err != nil || cam.DiscoveryHidden {
@@ -189,6 +236,9 @@ func (m *Manager) handleCameraAdopted(cameraID, remoteIP string) {
 	}
 	if _, err := m.store.UpdateCamera(cameraID, func(c *config.Camera) error {
 		c.DiscoveryHidden = true
+		if remoteIP != "" {
+			c.AdoptedBy = remoteIP
+		}
 		return nil
 	}); err != nil {
 		m.logger.Warn("failed to mark camera discovery hidden", "camera_id", cameraID, "error", err)
@@ -205,12 +255,13 @@ func (m *Manager) handleCameraAdopted(cameraID, remoteIP string) {
 		return
 	}
 	rc.target.Camera.DiscoveryHidden = true
+	rc.target.Camera.AdoptedBy = remoteIP
 	rc.server.SetState(rc.target.Camera, settings)
 	m.running[cameraID] = rc
 
 	m.discovery.AnnounceBye(rc.target)
 	m.syncDiscoveryTargetsLocked(settings)
-	m.logger.Info("camera adopted by remote ONVIF client; pausing WS-Discovery",
+	m.logger.Info("camera adopted by remote ONVIF/RTSP client; pausing WS-Discovery",
 		"camera", rc.target.Camera.Name,
 		"remote_ip", remoteIP,
 	)
