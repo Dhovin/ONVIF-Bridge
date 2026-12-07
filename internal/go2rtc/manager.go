@@ -34,7 +34,7 @@ type go2rtcConfig struct {
 	Log     map[string]string            `yaml:"log"`
 	FFmpeg  map[string]string            `yaml:"ffmpeg,omitempty"`
 	Wyze    map[string]wyzeAccountConfig `yaml:"wyze,omitempty"`
-	Streams map[string]string            `yaml:"streams,omitempty"`
+	Streams map[string]any               `yaml:"streams,omitempty"`
 }
 
 // HardwareStatus reports configured and active FFmpeg hardware transcoding capabilities.
@@ -200,10 +200,14 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	if rtspPort <= 0 {
 		rtspPort = 8554
 	}
-	streams := make(map[string]string)
+	streams := make(map[string]any)
 	for _, cam := range st.Cameras {
 		for k, v := range BuildCameraStreams(cam, rtspPort) {
-			streams[k] = v
+			if parts := SplitSources(v); len(parts) > 1 {
+				streams[k] = parts
+			} else {
+				streams[k] = v
+			}
 		}
 	}
 	if len(streams) > 0 {
@@ -331,7 +335,12 @@ func NeedsYAMLReload(cam config.Camera) bool {
 }
 
 func isTrustedOnlySource(src string) bool {
-	return strings.HasPrefix(src, "exec:") || strings.HasPrefix(src, "ffmpeg:") || strings.HasPrefix(src, "expr:")
+	for _, part := range SplitSources(src) {
+		if strings.HasPrefix(part, "exec:") || strings.HasPrefix(part, "ffmpeg:") || strings.HasPrefix(part, "expr:") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) superviseLoop(ctx context.Context, cfgPath string, onReady func()) {

@@ -316,3 +316,44 @@ func TestHardwareAccelSelection(t *testing.T) {
 		t.Fatalf("expected forced nvenc to emit h264_nvenc, got:\n%s", string(b4))
 	}
 }
+
+func TestPassthroughAACMode(t *testing.T) {
+	cam := config.Camera{
+		Slug:          "great_room",
+		Enabled:       true,
+		CodecMode:     config.CodecPassthroughAAC,
+		AudioEnabled:  true,
+		MainStreamURL: "nest:?device_id=d1&protocols=RTSP",
+	}
+	streams := BuildCameraStreams(cam, 8554)
+	want := "nest:?device_id=d1&protocols=RTSP" + SourceSeparator + "ffmpeg:great_room_main#audio=aac/16000"
+	if streams["great_room_main"] != want {
+		t.Fatalf("unexpected _main: %q", streams["great_room_main"])
+	}
+	if _, ok := streams["great_room_main_raw"]; ok {
+		t.Fatalf("passthrough_aac must not create a _raw stage: %+v", streams)
+	}
+	if parts := SplitSources(streams["great_room_main"]); len(parts) != 2 || parts[0] != cam.MainStreamURL {
+		t.Fatalf("unexpected split: %+v", parts)
+	}
+	if !NeedsYAMLReload(cam) {
+		t.Fatalf("expected YAML reload for ffmpeg audio track")
+	}
+	if q := MainStreamQuery(cam); q != "?video&audio=aac" {
+		t.Fatalf("unexpected query %q", q)
+	}
+
+	// Audio disabled: behaves exactly like passthrough.
+	cam.AudioEnabled = false
+	streams = BuildCameraStreams(cam, 8554)
+	if streams["great_room_main"] != cam.MainStreamURL || MainStreamQuery(cam) != "" {
+		t.Fatalf("audio-off passthrough_aac should be plain passthrough: %+v", streams)
+	}
+
+	// Plain passthrough unchanged.
+	cam.CodecMode = config.CodecPassthrough
+	cam.AudioEnabled = true
+	if BuildCameraStreams(cam, 8554)["great_room_main"] != cam.MainStreamURL || MainStreamQuery(cam) != "" {
+		t.Fatalf("passthrough behaviour changed")
+	}
+}

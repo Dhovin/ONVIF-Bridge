@@ -13,6 +13,10 @@ const (
 
 	CodecPassthrough   = "passthrough"
 	CodecTranscodeH264 = "transcode_h264"
+	// CodecPassthroughAAC passes the source video through untouched (no FFmpeg in the
+	// video path) and adds a separate FFmpeg audio-only AAC track. Useful for sources
+	// whose audio UniFi Protect rejects (e.g. Opus from Google Nest WebRTC).
+	CodecPassthroughAAC = "passthrough_aac"
 
 	HWAccelAuto  = "auto"
 	HWAccelNVENC = "nvenc"

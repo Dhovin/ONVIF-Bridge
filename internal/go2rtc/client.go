@@ -159,7 +159,12 @@ func (c *Client) PutStream(ctx context.Context, name, src string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(src) == "" {
 		return nil
 	}
-	u := fmt.Sprintf("%s/api/streams?name=%s&src=%s", c.baseURL, url.QueryEscape(name), url.QueryEscape(src))
+	q := url.Values{}
+	q.Set("name", name)
+	for _, part := range SplitSources(src) {
+		q.Add("src", part)
+	}
+	u := fmt.Sprintf("%s/api/streams?%s", c.baseURL, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, nil)
 	if err != nil {
 		return err
@@ -195,6 +200,31 @@ func (c *Client) DeleteStream(ctx context.Context, name string) error {
 		return fmt.Errorf("go2rtc delete stream %q failed (%d)", name, resp.StatusCode)
 	}
 	return nil
+}
+
+// SourceSeparator joins multiple go2rtc sources for one stream inside a single string.
+// go2rtc merges the tracks of all sources of a stream; consumers pick tracks by codec.
+const SourceSeparator = "\n"
+
+// SplitSources splits a possibly multi-source stream value into its individual sources.
+func SplitSources(src string) []string {
+	parts := strings.Split(src, SourceSeparator)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// MainStreamQuery returns the RTSP query an NVR should use for a camera's main stream,
+// or "" when go2rtc's default track selection is fine.
+func MainStreamQuery(cam config.Camera) string {
+	if cam.CodecMode == config.CodecPassthroughAAC && cam.AudioEnabled {
+		return "?video&audio=aac"
+	}
+	return ""
 }
 
 // IsFFmpegNativeSource reports whether rawURL uses a scheme that ffmpeg can open directly with -i.
@@ -267,6 +297,13 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 			rawKey := streamKey + "_raw"
 			out[rawKey] = src
 			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight, bitrate)
+			return
+		}
+		if cam.CodecMode == config.CodecPassthroughAAC && cam.AudioEnabled &&
+			!strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
+			// Video straight from the source; FFmpeg only builds an extra AAC audio track
+			// from this same stream (go2rtc excludes the FFmpeg source itself from its input).
+			out[streamKey] = src + SourceSeparator + "ffmpeg:" + streamKey + "#audio=aac/16000"
 			return
 		}
 		out[streamKey] = src
