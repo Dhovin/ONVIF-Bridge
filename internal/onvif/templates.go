@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
+	"github.com/onvif-bridge/onvif-bridge/internal/go2rtc"
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
 )
 
@@ -274,6 +275,10 @@ func profileGovLength(cam config.Camera, isSub bool, fps int) int {
 }
 
 func subDimensions(cam config.Camera) (int, int) {
+	if strings.TrimSpace(cam.SubStreamURL) == "" && strings.TrimSpace(cam.MainStreamURL) != "" {
+		// The sub stream is derived from _main: report the size FFmpeg actually produces.
+		return go2rtc.DerivedSubDimensions(cam)
+	}
 	sw, sh := cam.SubWidth, cam.SubHeight
 	if sw <= 0 {
 		sw = 640

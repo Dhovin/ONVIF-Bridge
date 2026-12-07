@@ -1,8 +1,11 @@
 package go2rtc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -355,5 +358,32 @@ func TestPassthroughAACMode(t *testing.T) {
 	cam.AudioEnabled = true
 	if BuildCameraStreams(cam, 8554)["great_room_main"] != cam.MainStreamURL || MainStreamQuery(cam) != "" {
 		t.Fatalf("passthrough behaviour changed")
+	}
+}
+
+func TestDerivedSubDimensionsAndJPEGSize(t *testing.T) {
+	// 4:3 Nest Hub Max: scale=-2:360 gives 480x360, not the old fixed 640x360.
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1152, Height: 864}); w != 480 || h != 360 {
+		t.Fatalf("4:3 sub = %dx%d, want 480x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1920, Height: 1080}); w != 640 || h != 360 {
+		t.Fatalf("16:9 sub = %dx%d, want 640x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{}); w != 640 || h != 360 {
+		t.Fatalf("unknown sub = %dx%d, want 640x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1152, Height: 864, SubHeight: 480}); w != 640 || h != 480 {
+		t.Fatalf("custom sub height = %dx%d, want 640x480", w, h)
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 1152, 864)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if w, h, err := DimensionsFromJPEG(buf.Bytes()); err != nil || w != 1152 || h != 864 {
+		t.Fatalf("DimensionsFromJPEG = %d,%d,%v", w, h, err)
+	}
+	if _, _, err := DimensionsFromJPEG([]byte("not a jpeg")); err == nil {
+		t.Fatalf("expected error for non-JPEG input")
 	}
 }

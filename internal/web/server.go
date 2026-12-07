@@ -1032,6 +1032,7 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 	} else {
 		out["snapshot_ok"] = true
 		out["snapshot_bytes"] = len(img)
+		s.learnDimensions(r.Context(), cam, img, out)
 	}
 
 	stCtx, stCancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -1100,4 +1101,31 @@ func setUserMeta(c *config.Camera, key string, on bool) {
 		return
 	}
 	delete(c.Metadata, key)
+}
+
+// learnDimensions reads the real size of the _main stream from a snapshot and, unless
+// the user set the dimensions by hand, updates the camera so ONVIF profiles report what
+// the NVR will actually receive (e.g. a Nest Hub Max sends 1152x864, not the 1920x1080
+// that the SDM API advertises).
+func (s *Server) learnDimensions(ctx context.Context, cam config.Camera, jpegBytes []byte, out map[string]any) {
+	w, h, err := go2rtc.DimensionsFromJPEG(jpegBytes)
+	if err != nil {
+		out["detected_dimensions_error"] = err.Error()
+		return
+	}
+	out["detected_width"] = w
+	out["detected_height"] = h
+	if (w == cam.Width && h == cam.Height) || cam.Metadata[config.MetaUserDimensions] != "" {
+		return
+	}
+	if _, err := s.store.UpdateCamera(cam.ID, func(c *config.Camera) error {
+		c.Width, c.Height = w, h
+		return nil
+	}); err != nil {
+		out["dimensions_update_error"] = err.Error()
+		return
+	}
+	out["dimensions_updated"] = true
+	s.logger.Info("updated camera dimensions from stream", "camera", cam.Name, "width", w, "height", h)
+	_ = s.onvifMgr.Reconcile(ctx)
 }

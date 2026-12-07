@@ -1,9 +1,11 @@
 package go2rtc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
@@ -329,14 +331,46 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		// keyframe (transcoded) or is the upstream itself (passthrough), so only one
 		// consumer ever reads the upstream source.
 		subInputRef := cam.Slug + "_main"
-		subTargetH := cam.SubHeight
-		if subTargetH <= 0 || subTargetH > 720 {
-			subTargetH = 360
-		}
+		_, subTargetH := DerivedSubDimensions(cam)
 		out[cam.Slug+"_sub"] = BuildTranscodeStreamSource(subInputRef, cam.AudioEnabled, subTargetH, "512k")
 	}
 
 	return out
+}
+
+// DimensionsFromJPEG returns the pixel size of a JPEG snapshot without decoding it fully.
+func DimensionsFromJPEG(b []byte) (int, int, error) {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
+	if err != nil {
+		return 0, 0, fmt.Errorf("read snapshot size: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, fmt.Errorf("read snapshot size: invalid %dx%d", cfg.Width, cfg.Height)
+	}
+	return cfg.Width, cfg.Height, nil
+}
+
+// DerivedSubDimensions returns the size of the low-res _sub stream that BuildCameraStreams
+// derives from _main when no SubStreamURL is set. The height comes from SubHeight
+// (default 360, max 720); the width keeps the main stream's aspect ratio, matching
+// FFmpeg's scale=-2:<height>. Without known main dimensions it falls back to 16:9.
+func DerivedSubDimensions(cam config.Camera) (int, int) {
+	h := cam.SubHeight
+	if h <= 0 || h > 720 {
+		h = 360
+	}
+	if cam.Width <= 0 || cam.Height <= 0 {
+		return evenRound(float64(h) * 16 / 9), h
+	}
+	return evenRound(float64(h) * float64(cam.Width) / float64(cam.Height)), h
+}
+
+func evenRound(v float64) int {
+	n := int(v/2+0.5) * 2
+	if n < 2 {
+		n = 2
+	}
+	return n
 }
 
 // SyncCamera pushes main and sub streams for a camera into go2rtc.

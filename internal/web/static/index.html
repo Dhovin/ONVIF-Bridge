@@ -362,6 +362,20 @@
         <label>Sub Stream URL
           <input type="text" id="editCamSubUrl">
         </label>
+        <div class="row-2">
+          <label>Width
+            <input type="number" id="editCamWidth" min="16" max="8192">
+          </label>
+          <label>Height
+            <input type="number" id="editCamHeight" min="16" max="8192">
+          </label>
+        </div>
+        <div class="row-2">
+          <label>Frame rate (fps)
+            <input type="number" id="editCamFPS" min="1" max="120">
+          </label>
+          <small class="muted" style="margin-top: 22px;">Reported to the NVR. Use <em>Probe stream</em> to detect the real resolution.</small>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn secondary" data-close="modalEditCam">Cancel</button>
           <button type="submit" class="btn primary">Save Changes</button>
