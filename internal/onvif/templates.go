@@ -250,28 +250,68 @@ func BuildGetDiscoveryModeResponse(discoverable bool) string {
     </tds:GetDiscoveryModeResponse>`, mode))
 }
 
-func profileXML(cam config.Camera, token, name string, w, h, bitrate int) string {
+// HasSubProfile reports whether a secondary low-resolution profile_2 is available
+// (either from an explicit SubStreamURL or derived from MainStreamURL).
+func HasSubProfile(cam config.Camera) bool {
+	return strings.TrimSpace(cam.SubStreamURL) != "" || strings.TrimSpace(cam.MainStreamURL) != ""
+}
+
+func profileAudioConfig(cam config.Camera, isSub bool) (encoding string, bitrate int, sampleRate int) {
+	if !isSub && cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
+		return "G711", 64, 8000
+	}
+	if isSub && strings.TrimSpace(cam.SubStreamURL) != "" && cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
+		return "G711", 64, 8000
+	}
+	return "AAC", 64, 16000
+}
+
+func profileGovLength(cam config.Camera, isSub bool, fps int) int {
+	if cam.CodecMode == config.CodecTranscodeH264 || (isSub && strings.TrimSpace(cam.SubStreamURL) == "") {
+		return 30
+	}
+	return fps
+}
+
+func subDimensions(cam config.Camera) (int, int) {
+	sw, sh := cam.SubWidth, cam.SubHeight
+	if sw <= 0 {
+		sw = 640
+	}
+	if sh <= 0 {
+		sh = 360
+	}
+	return sw, sh
+}
+
+func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub bool) string {
 	audioBlock := ""
 	if cam.AudioEnabled {
-		audioBlock = `
+		audioEncToken := "audio_enc_1"
+		if isSub {
+			audioEncToken = "audio_enc_2"
+		}
+		audEnc, audBitrate, audSampleRate := profileAudioConfig(cam, isSub)
+		audioBlock = fmt.Sprintf(`
         <tt:AudioSourceConfiguration token="audio_src_1">
           <tt:Name>AudioSourceConfig</tt:Name>
           <tt:UseCount>2</tt:UseCount>
           <tt:SourceToken>audio_1</tt:SourceToken>
         </tt:AudioSourceConfiguration>
-        <tt:AudioEncoderConfiguration token="audio_enc_1">
+        <tt:AudioEncoderConfiguration token="%s">
           <tt:Name>AudioEncoderConfig</tt:Name>
           <tt:UseCount>2</tt:UseCount>
-          <tt:Encoding>AAC</tt:Encoding>
-          <tt:Bitrate>64</tt:Bitrate>
-          <tt:SampleRate>16000</tt:SampleRate>
-        </tt:AudioEncoderConfiguration>`
+          <tt:Encoding>%s</tt:Encoding>
+          <tt:Bitrate>%d</tt:Bitrate>
+          <tt:SampleRate>%d</tt:SampleRate>
+        </tt:AudioEncoderConfiguration>`, audioEncToken, esc(audEnc), audBitrate, audSampleRate)
 	}
 
 	fps := cam.FPS
 	if fps <= 0 {
 		fps = 20
 	}
+	govLen := profileGovLength(cam, isSub, fps)
 
 	return fmt.Sprintf(`
       <trt:Profiles token="%s" fixed="true">
@@ -304,23 +344,17 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int) string
         </tt:VideoEncoderConfiguration>%s
       </trt:Profiles>`,
 		esc(token), esc(name), cam.Width, cam.Height, esc(token), esc(name+"_H264"),
-		w, h, fps, bitrate, fps, audioBlock,
+		w, h, fps, bitrate, govLen, audioBlock,
 	)
 }
 
 func BuildGetProfilesResponse(cam config.Camera) string {
 	var sb strings.Builder
 	sb.WriteString("<trt:GetProfilesResponse>")
-	sb.WriteString(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096))
-	if cam.SubStreamURL != "" {
-		sw, sh := cam.SubWidth, cam.SubHeight
-		if sw <= 0 {
-			sw = 640
-		}
-		if sh <= 0 {
-			sh = 360
-		}
-		sb.WriteString(profileXML(cam, "profile_2", "SubStream", sw, sh, 1024))
+	sb.WriteString(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096, false))
+	if HasSubProfile(cam) {
+		sw, sh := subDimensions(cam)
+		sb.WriteString(profileXML(cam, "profile_2", "SubStream", sw, sh, 768, true))
 	}
 	sb.WriteString("</trt:GetProfilesResponse>")
 	return soapEnvelope(sb.String())
@@ -329,21 +363,15 @@ func BuildGetProfilesResponse(cam config.Camera) string {
 func BuildGetProfileResponse(cam config.Camera, token string) (string, bool) {
 	switch token {
 	case "", "profile_1":
-		inner := strings.ReplaceAll(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096), "<trt:Profiles", "<trt:Profile")
+		inner := strings.ReplaceAll(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096, false), "<trt:Profiles", "<trt:Profile")
 		inner = strings.ReplaceAll(inner, "</trt:Profiles>", "</trt:Profile>")
 		return soapEnvelope("<trt:GetProfileResponse>" + inner + "</trt:GetProfileResponse>"), true
 	case "profile_2":
-		if cam.SubStreamURL == "" {
+		if !HasSubProfile(cam) {
 			return "", false
 		}
-		sw, sh := cam.SubWidth, cam.SubHeight
-		if sw <= 0 {
-			sw = 640
-		}
-		if sh <= 0 {
-			sh = 360
-		}
-		inner := strings.ReplaceAll(profileXML(cam, "profile_2", "SubStream", sw, sh, 1024), "<trt:Profiles", "<trt:Profile")
+		sw, sh := subDimensions(cam)
+		inner := strings.ReplaceAll(profileXML(cam, "profile_2", "SubStream", sw, sh, 768, true), "<trt:Profiles", "<trt:Profile")
 		inner = strings.ReplaceAll(inner, "</trt:Profiles>", "</trt:Profile>")
 		return soapEnvelope("<trt:GetProfileResponse>" + inner + "</trt:GetProfileResponse>"), true
 	default:
@@ -385,8 +413,9 @@ func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
 	if fps <= 0 {
 		fps = 20
 	}
-	return soapEnvelope(fmt.Sprintf(`
-    <trt:GetVideoEncoderConfigurationsResponse>
+	var sb strings.Builder
+	sb.WriteString("<trt:GetVideoEncoderConfigurationsResponse>")
+	sb.WriteString(fmt.Sprintf(`
       <trt:Configurations token="video_enc_profile_1">
         <tt:Name>MainStream_H264</tt:Name>
         <tt:UseCount>1</tt:UseCount>
@@ -400,8 +429,27 @@ func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
         </tt:RateControl>
         <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
         <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-      </trt:Configurations>
-    </trt:GetVideoEncoderConfigurationsResponse>`, cam.Width, cam.Height, fps, fps))
+      </trt:Configurations>`, cam.Width, cam.Height, fps, profileGovLength(cam, false, fps)))
+	if HasSubProfile(cam) {
+		sw, sh := subDimensions(cam)
+		sb.WriteString(fmt.Sprintf(`
+      <trt:Configurations token="video_enc_profile_2">
+        <tt:Name>SubStream_H264</tt:Name>
+        <tt:UseCount>1</tt:UseCount>
+        <tt:Encoding>H264</tt:Encoding>
+        <tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
+        <tt:Quality>5</tt:Quality>
+        <tt:RateControl>
+          <tt:FrameRateLimit>%d</tt:FrameRateLimit>
+          <tt:EncodingInterval>1</tt:EncodingInterval>
+          <tt:BitrateLimit>768</tt:BitrateLimit>
+        </tt:RateControl>
+        <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
+        <tt:SessionTimeout>PT60S</tt:SessionTimeout>
+      </trt:Configurations>`, sw, sh, fps, profileGovLength(cam, true, fps)))
+	}
+	sb.WriteString("</trt:GetVideoEncoderConfigurationsResponse>")
+	return soapEnvelope(sb.String())
 }
 
 func BuildGetVideoEncoderConfigurationOptionsResponse(cam config.Camera) string {
@@ -438,16 +486,32 @@ func BuildGetAudioEncoderConfigurationsResponse(cam config.Camera) string {
 	if !cam.AudioEnabled {
 		return soapEnvelope(`<trt:GetAudioEncoderConfigurationsResponse/>`)
 	}
-	return soapEnvelope(`
-    <trt:GetAudioEncoderConfigurationsResponse>
+	mainEnc, mainBitrate, mainRate := profileAudioConfig(cam, false)
+	var sb strings.Builder
+	sb.WriteString("<trt:GetAudioEncoderConfigurationsResponse>")
+	sb.WriteString(fmt.Sprintf(`
       <trt:Configurations token="audio_enc_1">
         <tt:Name>AudioEncoderConfig</tt:Name>
         <tt:UseCount>2</tt:UseCount>
-        <tt:Encoding>AAC</tt:Encoding>
-        <tt:Bitrate>64</tt:Bitrate>
-        <tt:SampleRate>16000</tt:SampleRate>
-      </trt:Configurations>
-    </trt:GetAudioEncoderConfigurationsResponse>`)
+        <tt:Encoding>%s</tt:Encoding>
+        <tt:Bitrate>%d</tt:Bitrate>
+        <tt:SampleRate>%d</tt:SampleRate>
+      </trt:Configurations>`, esc(mainEnc), mainBitrate, mainRate))
+	if HasSubProfile(cam) {
+		subEnc, subBitrate, subRate := profileAudioConfig(cam, true)
+		if subEnc != mainEnc || subRate != mainRate {
+			sb.WriteString(fmt.Sprintf(`
+      <trt:Configurations token="audio_enc_2">
+        <tt:Name>SubAudioEncoderConfig</tt:Name>
+        <tt:UseCount>1</tt:UseCount>
+        <tt:Encoding>%s</tt:Encoding>
+        <tt:Bitrate>%d</tt:Bitrate>
+        <tt:SampleRate>%d</tt:SampleRate>
+      </trt:Configurations>`, esc(subEnc), subBitrate, subRate))
+		}
+	}
+	sb.WriteString("</trt:GetAudioEncoderConfigurationsResponse>")
+	return soapEnvelope(sb.String())
 }
 
 func BuildGetStreamUriResponse(rtspURI string) string {

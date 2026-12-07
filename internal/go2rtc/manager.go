@@ -35,6 +35,7 @@ type go2rtcConfig struct {
 		Format string `yaml:"format"`
 		Level  string `yaml:"level"`
 	} `yaml:"log"`
+	FFmpeg  map[string]string            `yaml:"ffmpeg,omitempty"`
 	Wyze    map[string]wyzeAccountConfig `yaml:"wyze,omitempty"`
 	Streams map[string]string            `yaml:"streams,omitempty"`
 }
@@ -100,6 +101,10 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	cfg.Log.Level = "info"
 	if st.Settings.DebugMode {
 		cfg.Log.Level = "debug"
+	}
+	cfg.FFmpeg = map[string]string{
+		"rtsp": "-fflags +genpts+discardcorrupt -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
+		"h264": "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -profile:v main -level:v 4.1 -preset:v superfast -tune:v zerolatency -pix_fmt:v yuv420p -x264-params repeat-headers=1",
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)

@@ -241,7 +241,7 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 		return BuildGetAudioEncoderConfigurationsResponse(cam), http.StatusOK, true
 	case "GetStreamUri":
 		token := params["ProfileToken"]
-		if token == "profile_2" && cam.SubStreamURL == "" {
+		if token == "profile_2" && !HasSubProfile(cam) {
 			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
 		}
 		streamSuffix := "_main"
@@ -255,7 +255,7 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 		if token == "" {
 			token = "profile_1"
 		}
-		if token == "profile_2" && cam.SubStreamURL == "" {
+		if token == "profile_2" && !HasSubProfile(cam) {
 			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
 		}
 		snapURI := fmt.Sprintf("%s/onvif/snapshot/%s", s.baseURL(), token)
@@ -297,7 +297,7 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 
 	profile := strings.TrimPrefix(r.URL.Path, "/onvif/snapshot/")
 	streamName := cam.Slug + "_main"
-	if profile == "profile_2" && cam.SubStreamURL != "" {
+	if profile == "profile_2" && strings.TrimSpace(cam.SubStreamURL) != "" {
 		streamName = cam.Slug + "_sub"
 	}
 

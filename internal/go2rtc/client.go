@@ -209,8 +209,8 @@ func IsFFmpegNativeSource(rawURL string) bool {
 }
 
 // BuildTranscodeStreamSource constructs a go2rtc ffmpeg: source that normalizes resolution,
-// H.264 video, and optional AAC audio for UniFi Protect compatibility.
-func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int) string {
+// H.264 video (optionally bitrate-capped), and optional AAC 16kHz mono audio for UniFi Protect.
+func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int, bitrate string) string {
 	var sb strings.Builder
 	sb.WriteString("ffmpeg:")
 	sb.WriteString(strings.TrimSpace(inputRef))
@@ -221,8 +221,12 @@ func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight
 		fmt.Fprintf(&sb, "#width=-2#height=%d", targetHeight)
 	}
 	sb.WriteString("#video=h264")
+	if b := strings.TrimSpace(bitrate); b != "" {
+		sb.WriteString("#bitrate=")
+		sb.WriteString(b)
+	}
 	if audioEnabled {
-		sb.WriteString("#audio=aac")
+		sb.WriteString("#audio=aac/16000")
 	}
 	return sb.String()
 }
@@ -234,7 +238,7 @@ func BuildStreamSource(rawURL, codecMode string, audioEnabled bool) string {
 		return ""
 	}
 	if codecMode == config.CodecTranscodeH264 && !strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
-		return BuildTranscodeStreamSource(src, audioEnabled, 0)
+		return BuildTranscodeStreamSource(src, audioEnabled, 0, "")
 	}
 	return src
 }
@@ -242,28 +246,27 @@ func BuildStreamSource(rawURL, codecMode string, audioEnabled bool) string {
 // BuildCameraStreams returns the go2rtc stream definitions for cam keyed by stream name.
 // For non-FFmpeg-native schemes (nest:, webrtc:, wyze:) in transcode_h264 mode, it emits a
 // two-stage pipeline: <slug>_main_raw -> ffmpeg:<slug>_main_raw#width=-2#height=...#video=h264...
+// When no native SubStreamURL exists, it derives an on-demand low-res _sub stream sharing the upstream connection.
 func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 	out := make(map[string]string)
 	if !cam.Enabled {
 		return out
 	}
-	if rtspPort <= 0 {
-		rtspPort = 8554
-	}
+	_ = rtspPort
 
-	addStream := func(streamKey, rawURL string, targetHeight int) {
+	addStream := func(streamKey, rawURL string, targetHeight int, bitrate string) {
 		src := strings.TrimSpace(rawURL)
 		if src == "" {
 			return
 		}
 		if cam.CodecMode == config.CodecTranscodeH264 && !strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
 			if IsFFmpegNativeSource(src) {
-				out[streamKey] = BuildTranscodeStreamSource(src, cam.AudioEnabled, targetHeight)
+				out[streamKey] = BuildTranscodeStreamSource(src, cam.AudioEnabled, targetHeight, bitrate)
 				return
 			}
 			rawKey := streamKey + "_raw"
 			out[rawKey] = src
-			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight)
+			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight, bitrate)
 			return
 		}
 		out[streamKey] = src
@@ -273,16 +276,24 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 	if mainTargetH <= 0 || mainTargetH > 1080 {
 		mainTargetH = 1080
 	}
-	addStream(cam.Slug+"_main", cam.MainStreamURL, mainTargetH)
+	addStream(cam.Slug+"_main", cam.MainStreamURL, mainTargetH, "2500k")
 
 	if strings.TrimSpace(cam.SubStreamURL) != "" {
 		subTargetH := cam.SubHeight
 		if subTargetH <= 0 || subTargetH > 720 {
 			subTargetH = 720
 		}
-		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH)
+		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH, "512k")
 	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
-		out[cam.Slug+"_sub"] = fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
+		subInputRef := cam.Slug + "_main"
+		if _, hasMainRaw := out[cam.Slug+"_main_raw"]; hasMainRaw {
+			subInputRef = cam.Slug + "_main_raw"
+		}
+		subTargetH := cam.SubHeight
+		if subTargetH <= 0 || subTargetH > 720 {
+			subTargetH = 360
+		}
+		out[cam.Slug+"_sub"] = BuildTranscodeStreamSource(subInputRef, cam.AudioEnabled, subTargetH, "512k")
 	}
 
 	return out

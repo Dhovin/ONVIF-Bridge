@@ -334,7 +334,7 @@ func (m *Manager) RuntimeList() []CameraRuntime {
 
 		rt.ONVIFURL = "http://" + rt.Endpoint.AdvertiseIP + ":" + itoa(rt.Endpoint.ONVIFPort) + "/onvif/device_service"
 		rt.RTSPMainURL = "rtsp://" + rt.Endpoint.RTSPHost + ":" + itoa(rt.Endpoint.RTSPPort) + "/" + cam.Slug + "_main"
-		if cam.SubStreamURL != "" {
+		if HasSubProfile(cam) {
 			rt.RTSPSubURL = "rtsp://" + rt.Endpoint.RTSPHost + ":" + itoa(rt.Endpoint.RTSPPort) + "/" + cam.Slug + "_sub"
 		}
 		rt.SnapshotURL = "http://" + rt.Endpoint.AdvertiseIP + ":" + itoa(rt.Endpoint.ONVIFPort) + "/onvif/snapshot/profile_1"

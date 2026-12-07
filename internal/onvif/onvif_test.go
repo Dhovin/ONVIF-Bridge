@@ -459,3 +459,87 @@ func TestSnapshotHTTPDigestAndBasicAuth(t *testing.T) {
 		t.Fatalf("expected 200 for valid Basic auth, got %d", basicRec.Code)
 	}
 }
+
+func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
+	settings := testSettings()
+
+	// 1. Single-source Nest camera (SubStreamURL == "") must still advertise profile_1 & profile_2 with AAC 16000.
+	nestCam := config.Camera{
+		ID:            "nest-1",
+		Slug:          "office_camera",
+		Provider:      "nest",
+		Name:          "Office Camera",
+		Manufacturer:  "Google Nest",
+		Model:         "Nest Camera",
+		VirtualMAC:    "02:d9:cf:fc:ae:61",
+		ONVIFPort:     8004,
+		MainStreamURL: "nest:?device_id=1",
+		SubStreamURL:  "",
+		Width:         1920,
+		Height:        1080,
+		SubWidth:      640,
+		SubHeight:     360,
+		FPS:           20,
+		AudioEnabled:  true,
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	}
+	ep1 := netmgr.CameraEndpoint{BindIP: "127.0.0.1", AdvertiseIP: "127.0.0.1", ONVIFPort: 0, RTSPHost: "127.0.0.1", RTSPPort: 8554, VirtualMAC: nestCam.VirtualMAC}
+	srv1 := NewVirtualCameraServer(nestCam, settings, ep1, fakeSnapshotFetcher{}, nil)
+	if err := srv1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv1.Stop(context.Background())
+	srv1.Endpoint.AdvertiseIP = "127.0.0.1"
+
+	profsResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("GetProfiles failed: status=%d err=%v", status, err)
+	}
+	profsStr := string(profsResp)
+	if !strings.Contains(profsStr, `token="profile_1"`) || !strings.Contains(profsStr, `token="profile_2"`) {
+		t.Fatalf("expected both profile_1 and profile_2 for single-source Nest camera, got:\n%s", profsStr)
+	}
+	if !strings.Contains(profsStr, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(profsStr, "<tt:SampleRate>16000</tt:SampleRate>") {
+		t.Fatalf("expected AAC 16000 audio metadata for transcoded Nest camera, got:\n%s", profsStr)
+	}
+
+	uriResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_2</trt:ProfileToken></trt:GetStreamUri>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(uriResp), "rtsp://127.0.0.1:8554/office_camera_sub") {
+		t.Fatalf("expected rtsp://127.0.0.1:8554/office_camera_sub for profile_2, status=%d err=%v body=%s", status, err, string(uriResp))
+	}
+
+	// 2. Single-source Wyze KVS passthrough camera advertises G711 8000 for profile_1 and AAC 16000 for derived profile_2.
+	wyzeCam := config.Camera{
+		ID:            "wyze-1",
+		Slug:          "back_yard_cam",
+		Provider:      "wyze",
+		Name:          "Back Yard Cam",
+		Manufacturer:  "Wyze",
+		Model:         "HL_CAM4",
+		VirtualMAC:    "02:72:cc:76:4d:9a",
+		ONVIFPort:     8001,
+		MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
+		SubStreamURL:  "",
+		Width:         2560,
+		Height:        1440,
+		SubWidth:      640,
+		SubHeight:     360,
+		FPS:           20,
+		AudioEnabled:  true,
+		CodecMode:     config.CodecPassthrough,
+		Enabled:       true,
+	}
+	wyzeProfs := BuildGetProfilesResponse(wyzeCam)
+	if !strings.Contains(wyzeProfs, `token="profile_1"`) || !strings.Contains(wyzeProfs, `token="profile_2"`) {
+		t.Fatalf("expected both profile_1 and profile_2 for Wyze KVS camera")
+	}
+	if !strings.Contains(wyzeProfs, "<tt:Encoding>G711</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>8000</tt:SampleRate>") {
+		t.Fatalf("expected G711 8000 on profile_1 for Wyze KVS passthrough, got:\n%s", wyzeProfs)
+	}
+	if !strings.Contains(wyzeProfs, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>16000</tt:SampleRate>") {
+		t.Fatalf("expected AAC 16000 on derived profile_2 for Wyze KVS, got:\n%s", wyzeProfs)
+	}
+}

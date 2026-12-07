@@ -66,13 +66,14 @@ func TestDeleteStreamSyncAliasConsumersAndSnapshotRetry(t *testing.T) {
 		t.Fatalf("expected DELETE query 'src=old_sub', got %q", deletedQuery)
 	}
 
-	// 2. SyncCamera with empty SubStreamURL registers _sub loopback alias to _main.
+	// 2. SyncCamera with empty SubStreamURL derives low-res _sub stream from _main.
 	cam := config.Camera{
 		Slug:          "back_yard_cam",
 		Enabled:       true,
 		MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
 		SubStreamURL:  "",
 		CodecMode:     config.CodecPassthrough,
+		AudioEnabled:  true,
 	}
 	if err := client.SyncCamera(context.Background(), cam, 8554); err != nil {
 		t.Fatalf("SyncCamera failed: %v", err)
@@ -80,8 +81,9 @@ func TestDeleteStreamSyncAliasConsumersAndSnapshotRetry(t *testing.T) {
 	if putStreams["back_yard_cam_main"] != cam.MainStreamURL {
 		t.Fatalf("unexpected _main src: %q", putStreams["back_yard_cam_main"])
 	}
-	if putStreams["back_yard_cam_sub"] != "rtsp://127.0.0.1:8554/back_yard_cam_main" {
-		t.Fatalf("expected _sub loopback alias, got %q", putStreams["back_yard_cam_sub"])
+	wantDerivedSub := "ffmpeg:back_yard_cam_main#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000"
+	if putStreams["back_yard_cam_sub"] != wantDerivedSub {
+		t.Fatalf("expected derived _sub %q, got %q", wantDerivedSub, putStreams["back_yard_cam_sub"])
 	}
 
 	// 3. ListStreamConsumers parses active remote_addr.
@@ -117,11 +119,11 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main_raw"] != "nest:?client_id=cid&device_id=did" {
 		t.Fatalf("unexpected Nest _main_raw stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#audio=aac" {
+	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "rtsp://127.0.0.1:8554/office_camera_main" {
-		t.Fatalf("expected _sub loopback alias, got %+v", nestStreams)
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
+		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
 		t.Fatalf("expected Nest transcoded camera to require YAML reload")
@@ -137,7 +139,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		MainStreamURL: "nest:?device_id=db1",
 	}
 	dbStreams := BuildCameraStreams(doorbellCam, 8554)
-	if dbStreams["front_door_doorbell_main"] != "ffmpeg:front_door_doorbell_main_raw#width=-2#height=1080#video=h264" {
+	if dbStreams["front_door_doorbell_main"] != "ffmpeg:front_door_doorbell_main_raw#width=-2#height=1080#video=h264#bitrate=2500k" {
 		t.Fatalf("expected height capped at 1080 without audio, got %q", dbStreams["front_door_doorbell_main"])
 	}
 
@@ -152,7 +154,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	}
 	wyzeStreams := BuildCameraStreams(wyzeCam, 8554)
 	if wyzeStreams["back_yard_cam_main_raw"] != wyzeCam.MainStreamURL ||
-		wyzeStreams["back_yard_cam_main"] != "ffmpeg:back_yard_cam_main_raw#width=-2#height=1080#video=h264#audio=aac" {
+		wyzeStreams["back_yard_cam_main"] != "ffmpeg:back_yard_cam_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Wyze KVS transcode streams: %+v", wyzeStreams)
 	}
 
@@ -169,7 +171,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if _, hasRaw := rtspStreams["patio_main_raw"]; hasRaw {
 		t.Fatalf("expected direct RTSP transcode without _raw stream, got %+v", rtspStreams)
 	}
-	if rtspStreams["patio_main"] != "ffmpeg:rtsp://user:pass@192.168.1.50/stream1#width=-2#height=720#video=h264#audio=aac" {
+	if rtspStreams["patio_main"] != "ffmpeg:rtsp://user:pass@192.168.1.50/stream1#width=-2#height=720#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected direct RTSP transcode string: %q", rtspStreams["patio_main"])
 	}
 
@@ -205,8 +207,15 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if err != nil || !changed1 {
 		t.Fatalf("expected first SyncConfig changed=true, got changed=%v err=%v", changed1, err)
 	}
-	if raw, rerr := os.ReadFile(cfgPath); rerr != nil || !strings.Contains(string(raw), "office_camera_main_raw") {
+	raw, rerr := os.ReadFile(cfgPath)
+	if rerr != nil || !strings.Contains(string(raw), "office_camera_main_raw") {
 		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
+	}
+	yamlStr := string(raw)
+	for _, want := range []string{"+genpts+discardcorrupt", "-g 30", "-profile:v main", "repeat-headers=1"} {
+		if !strings.Contains(yamlStr, want) {
+			t.Fatalf("expected go2rtc.yaml ffmpeg config to contain %q, got:\n%s", want, yamlStr)
+		}
 	}
 	if _, changed2, err := mgr.SyncConfig(st); err != nil || changed2 {
 		t.Fatalf("expected identical second SyncConfig changed=false, got changed=%v err=%v", changed2, err)
