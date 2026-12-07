@@ -18,6 +18,11 @@ const (
 	// whose audio UniFi Protect rejects (e.g. Opus from Google Nest WebRTC).
 	CodecPassthroughAAC = "passthrough_aac"
 
+	// Camera.Metadata keys recording settings the user changed by hand, so that
+	// re-discovering an account (Sync) does not overwrite them.
+	MetaUserSubStreamURL = "user_sub_stream_url"
+	MetaUserDimensions   = "user_dimensions"
+
 	HWAccelAuto  = "auto"
 	HWAccelNVENC = "nvenc"
 	HWAccelCPU   = "cpu"

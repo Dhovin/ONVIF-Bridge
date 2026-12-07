@@ -630,6 +630,7 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := patch["sub_stream_url"].(string); ok {
 			c.SubStreamURL = strings.TrimSpace(v)
+			setUserMeta(c, config.MetaUserSubStreamURL, c.SubStreamURL != "")
 		}
 		if v, ok := patch["assigned_ip"].(string); ok {
 			c.AssignedIP = strings.TrimSpace(v)
@@ -643,14 +644,21 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		if v, ok := patch["onvif_port"].(float64); ok && int(v) > 0 {
 			c.ONVIFPort = int(v)
 		}
+		dimsSet := false
 		if v, ok := patch["width"].(float64); ok && int(v) > 0 {
 			c.Width = int(v)
+			dimsSet = true
 		}
 		if v, ok := patch["height"].(float64); ok && int(v) > 0 {
 			c.Height = int(v)
+			dimsSet = true
 		}
 		if v, ok := patch["fps"].(float64); ok && int(v) > 0 {
 			c.FPS = int(v)
+			dimsSet = true
+		}
+		if dimsSet {
+			setUserMeta(c, config.MetaUserDimensions, true)
 		}
 		return nil
 	})
@@ -1080,4 +1088,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// setUserMeta marks (or clears) a camera setting as user-edited so account Sync keeps it.
+func setUserMeta(c *config.Camera, key string, on bool) {
+	if on {
+		if c.Metadata == nil {
+			c.Metadata = make(map[string]string)
+		}
+		c.Metadata[key] = "1"
+		return
+	}
+	delete(c.Metadata, key)
 }

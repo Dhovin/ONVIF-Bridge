@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -376,20 +377,26 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			if d.FirmwareVersion != "" {
 				cam.FirmwareVersion = d.FirmwareVersion
 			}
-			cam.MainStreamURL = d.MainStreamURL
-			cam.SubStreamURL = d.SubStreamURL
-			if d.Width > 0 && d.Height > 0 {
+			prevMeta := cloneMap(cam.Metadata)
+			// Refresh credentials/device IDs from discovery, but keep a stream protocol the
+			// user chose by hand (e.g. protocols=RTSP vs WEB_RTC on a nest: URL).
+			cam.MainStreamURL = PreserveStreamProtocols(cam.MainStreamURL, d.MainStreamURL)
+			if prevMeta[config.MetaUserSubStreamURL] == "" {
+				cam.SubStreamURL = d.SubStreamURL
+			}
+			if d.Width > 0 && d.Height > 0 && prevMeta[config.MetaUserDimensions] == "" {
 				cam.Width = d.Width
 				cam.Height = d.Height
 			}
-			prevMigrated := cam.Metadata["nest_transcode_migrated"]
 			cam.Online = d.Online
 			cam.Metadata = cloneMap(d.Metadata)
-			if prevMigrated != "" {
-				if cam.Metadata == nil {
-					cam.Metadata = make(map[string]string)
+			for _, k := range []string{"nest_transcode_migrated", config.MetaUserSubStreamURL, config.MetaUserDimensions} {
+				if v := prevMeta[k]; v != "" {
+					if cam.Metadata == nil {
+						cam.Metadata = make(map[string]string)
+					}
+					cam.Metadata[k] = v
 				}
-				cam.Metadata["nest_transcode_migrated"] = prevMigrated
 			}
 			s.state.Cameras[existingIdx] = cam
 			results = append(results, cloneCamera(cam))
@@ -563,6 +570,31 @@ func cloneAccount(a config.Account) config.Account {
 	a.Credentials = cloneMap(a.Credentials)
 	a.Tokens = cloneMap(a.Tokens)
 	return a
+}
+
+// PreserveStreamProtocols returns discovered, but with the "protocols" query values from
+// existing when both are URLs of the same scheme (e.g. nest:?...). Discovery always emits
+// the provider's preferred protocol; a user who switched it by hand keeps their choice.
+func PreserveStreamProtocols(existing, discovered string) string {
+	existing, discovered = strings.TrimSpace(existing), strings.TrimSpace(discovered)
+	if existing == "" || discovered == "" {
+		return discovered
+	}
+	ei, di := strings.Index(existing, "?"), strings.Index(discovered, "?")
+	if ei < 0 || di < 0 || existing[:ei] != discovered[:di] {
+		return discovered
+	}
+	eq, err1 := url.ParseQuery(existing[ei+1:])
+	dq, err2 := url.ParseQuery(discovered[di+1:])
+	if err1 != nil || err2 != nil {
+		return discovered
+	}
+	want, ok := eq["protocols"]
+	if !ok || strings.Join(want, ",") == strings.Join(dq["protocols"], ",") {
+		return discovered
+	}
+	dq["protocols"] = want
+	return discovered[:di+1] + dq.Encode()
 }
 
 func cloneCamera(c config.Camera) config.Camera {
