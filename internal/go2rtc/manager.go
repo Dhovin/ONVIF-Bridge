@@ -3,6 +3,7 @@ package go2rtc
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -51,6 +52,16 @@ type Manager struct {
 	reloadDone  chan struct{}
 	parentCtx   context.Context
 	hasLocalBin bool
+	stdout      io.Writer
+	stderr      io.Writer
+}
+
+// SetOutputWriters sets optional stdout/stderr writers for the supervised go2rtc child process.
+func (m *Manager) SetOutputWriters(stdout, stderr io.Writer) {
+	m.mu.Lock()
+	m.stdout = stdout
+	m.stderr = stderr
+	m.mu.Unlock()
 }
 
 // NewManager creates a go2rtc Manager.
@@ -78,6 +89,9 @@ func (m *Manager) WriteConfig(st config.State) (string, error) {
 	cfg.RTSP.Listen = fmt.Sprintf(":%d", st.Settings.Go2RTCRTSPPort)
 	cfg.Log.Format = "text"
 	cfg.Log.Level = "info"
+	if st.Settings.DebugMode {
+		cfg.Log.Level = "debug"
+	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)
 	for _, acc := range st.Accounts {
@@ -220,9 +234,20 @@ func (m *Manager) superviseLoop(ctx context.Context, cfgPath string, onReady fun
 			return
 		}
 
+		m.mu.Lock()
+		stdout := m.stdout
+		stderr := m.stderr
+		m.mu.Unlock()
+		if stdout == nil {
+			stdout = os.Stdout
+		}
+		if stderr == nil {
+			stderr = os.Stderr
+		}
+
 		cmd := exec.CommandContext(ctx, m.boot.Go2RTCBin, "-config", cfgPath)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
 
 		m.logger.Info("starting embedded go2rtc", "bin", m.boot.Go2RTCBin, "config", cfgPath)
 		if err := cmd.Start(); err != nil {

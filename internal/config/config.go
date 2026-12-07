@@ -29,6 +29,7 @@ type BootstrapConfig struct {
 	MacvlanParent    string
 	DefaultONVIFUser string
 	DefaultONVIFPass string
+	DebugMode        bool
 }
 
 // Settings holds persistent runtime settings editable from the Web UI.
@@ -41,6 +42,7 @@ type Settings struct {
 	DefaultONVIFUser    string `json:"default_onvif_user"`
 	DefaultONVIFPass    string `json:"default_onvif_pass"`
 	WSDiscoveryDisabled bool   `json:"ws_discovery_disabled,omitempty"`
+	DebugMode           bool   `json:"debug_mode,omitempty"`
 }
 
 // Account represents a connected third-party camera service account.
@@ -120,7 +122,16 @@ func LoadBootstrap() BootstrapConfig {
 		MacvlanParent:    getEnv("MACVLAN_PARENT", "eth0"),
 		DefaultONVIFUser: getEnv("DEFAULT_ONVIF_USER", "onvif"),
 		DefaultONVIFPass: getEnv("DEFAULT_ONVIF_PASS", "onvif1234"),
+		DebugMode:        getEnvDebug(),
 	}
+}
+
+func getEnvDebug() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("DEBUG")))
+	if v == "true" || v == "1" || v == "yes" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("LOG_LEVEL")), "debug")
 }
 
 // DefaultSettings builds initial persistent settings from bootstrap config.
@@ -133,6 +144,7 @@ func (b BootstrapConfig) DefaultSettings() Settings {
 		Go2RTCRTSPPort:   b.Go2RTCRTSPPort,
 		DefaultONVIFUser: b.DefaultONVIFUser,
 		DefaultONVIFPass: b.DefaultONVIFPass,
+		DebugMode:        b.DebugMode,
 	}
 }
 

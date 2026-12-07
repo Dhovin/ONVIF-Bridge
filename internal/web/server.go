@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
 	"github.com/onvif-bridge/onvif-bridge/internal/go2rtc"
+	"github.com/onvif-bridge/onvif-bridge/internal/logging"
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/rtsp"
@@ -29,6 +32,7 @@ type Server struct {
 	providers *provider.Registry
 	onvifMgr  *onvif.Manager
 	logger    *slog.Logger
+	logMgr    *logging.Manager
 	mux       *http.ServeMux
 }
 
@@ -52,6 +56,11 @@ func NewServer(
 	return s
 }
 
+// SetLogManager wires the runtime logging manager for /api/diagnostics, /api/logs, and live Debug Mode toggles.
+func (s *Server) SetLogManager(lm *logging.Manager) {
+	s.logMgr = lm
+}
+
 func (s *Server) Handler() http.Handler {
 	return s.mux
 }
@@ -59,6 +68,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/status", s.handleStatus)
+	s.mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
+	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
 	s.mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 
@@ -75,6 +86,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/cameras/{id}", s.handleUpdateCamera)
 	s.mux.HandleFunc("DELETE /api/cameras/{id}", s.handleDeleteCamera)
 	s.mux.HandleFunc("POST /api/cameras/{id}/selftest", s.handleCameraSelfTest)
+	s.mux.HandleFunc("POST /api/cameras/{id}/probe-stream", s.handleCameraProbeStream)
 	s.mux.HandleFunc("GET /api/cameras/{id}/snapshot", s.handleCameraSnapshot)
 
 	sub, err := fs.Sub(staticFS, "static")
@@ -119,12 +131,14 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		DefaultONVIFUser    string `json:"default_onvif_user"`
 		DefaultONVIFPass    string `json:"default_onvif_pass"`
 		WSDiscoveryDisabled *bool  `json:"ws_discovery_disabled"`
+		DebugMode           *bool  `json:"debug_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 
+	prevDebug := s.store.Settings().DebugMode
 	updated, err := s.store.UpdateSettings(func(cur *config.Settings) error {
 		if strings.TrimSpace(in.AdvertiseIP) != "" {
 			cur.AdvertiseIP = strings.TrimSpace(in.AdvertiseIP)
@@ -150,13 +164,26 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		if in.WSDiscoveryDisabled != nil {
 			cur.WSDiscoveryDisabled = *in.WSDiscoveryDisabled
 		}
+		if in.DebugMode != nil {
+			cur.DebugMode = *in.DebugMode
+		}
 		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	debugChanged := updated.DebugMode != prevDebug
+	if s.logMgr != nil {
+		s.logMgr.SetDebug(updated.DebugMode)
+	}
+	if debugChanged && s.logger != nil {
+		s.logger.Info("debug mode updated", "enabled", updated.DebugMode)
+	}
 	_ = s.onvifMgr.Reconcile(r.Context())
+	if debugChanged && s.go2rtc != nil {
+		_ = s.go2rtc.Reload(r.Context(), s.store.Snapshot())
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -453,6 +480,10 @@ func (s *Server) handleWyzeSignaling(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
+	if s.logger != nil {
+		s.logger.Debug("handling wyze KVS signaling request", "mac", mac, "account_id", acc.ID)
+	}
 	sig, tokensUpdated, err := signaler.GetKVSSignaling(r.Context(), acc.Credentials, acc.Tokens, mac)
 	if tokensUpdated {
 		if _, saveErr := s.store.UpsertAccount(acc); saveErr != nil {
@@ -460,13 +491,21 @@ func (s *Server) handleWyzeSignaling(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		s.logger.Warn("wyze KVS signaling failed", "mac", mac, "error", err)
+		s.logger.Warn("wyze KVS signaling failed", "mac", mac, "elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		status := http.StatusBadGateway
 		if errors.Is(err, wyze.ErrKVSNotSupported) {
 			status = http.StatusNotFound
 		}
 		writeJSON(w, status, map[string]string{"result": err.Error(), "cam": mac})
 		return
+	}
+	if s.logger != nil {
+		s.logger.Info("served wyze KVS signaling for go2rtc",
+			"mac", mac,
+			"tokens_updated", tokensUpdated,
+			"ice_servers", len(sig.Servers),
+			"elapsed_ms", time.Since(start).Milliseconds(),
+		)
 	}
 
 	writeJSON(w, http.StatusOK, sig)
@@ -670,7 +709,7 @@ func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "camera is disabled")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	img, err := s.go2rtc.Client().GetSnapshot(ctx, cam.Slug+"_main")
 	if err != nil {
@@ -681,6 +720,278 @@ func (s *Server) handleCameraSnapshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(img)
+}
+
+func parseBoundedInt(raw string, def, max int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+func sanitizeStreamStatus(st go2rtc.StreamStatus) go2rtc.StreamStatus {
+	out := go2rtc.StreamStatus{
+		Producers: make([]go2rtc.StreamProducer, len(st.Producers)),
+		Consumers: make([]go2rtc.StreamConsumer, len(st.Consumers)),
+	}
+	for i, p := range st.Producers {
+		p.URL = logging.RedactURL(p.URL)
+		p.Source = logging.RedactURL(p.Source)
+		out.Producers[i] = p
+	}
+	copy(out.Consumers, st.Consumers)
+	return out
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	lines := parseBoundedInt(r.URL.Query().Get("lines"), 100, 500)
+	settings := s.store.Settings()
+	redactedSettings := settings
+	if redactedSettings.DefaultONVIFPass != "" {
+		redactedSettings.DefaultONVIFPass = "***"
+	}
+
+	healthy, running, g2rErr := s.go2rtc.Status(r.Context())
+	streamCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	rawStreams, streamErr := s.go2rtc.Client().ListStreamStatus(streamCtx)
+	cancel()
+
+	streamsErrMsg := ""
+	if streamErr != nil {
+		streamsErrMsg = streamErr.Error()
+	}
+
+	accsOut := make([]map[string]any, 0)
+	for _, a := range s.store.ListAccounts() {
+		ident := a.Credentials["email"]
+		if ident == "" && a.Credentials["project_id"] != "" {
+			ident = "Project " + a.Credentials["project_id"]
+		}
+		accsOut = append(accsOut, map[string]any{
+			"id":                a.ID,
+			"provider":          a.Provider,
+			"name":              a.Name,
+			"email":             ident,
+			"has_access_token":  strings.TrimSpace(a.Tokens["access_token"]) != "",
+			"has_refresh_token": strings.TrimSpace(a.Tokens["refresh_token"]) != "" || strings.TrimSpace(a.Credentials["refresh_token"]) != "",
+			"last_sync":         a.LastSync,
+			"last_error":        a.LastError,
+			"stream_mode":       a.Credentials["stream_mode"],
+			"proxy_configured":  strings.TrimSpace(a.Credentials["proxy_url"]) != "",
+		})
+	}
+
+	camsOut := make([]map[string]any, 0)
+	for _, rt := range s.onvifMgr.RuntimeList() {
+		c := rt.Camera
+		mainName := c.Slug + "_main"
+		subName := c.Slug + "_sub"
+		mainStat := rawStreams[mainName]
+		subStat := rawStreams[subName]
+
+		var bytesRecv, bytesSend int64
+		mediaSet := make(map[string]struct{})
+		medias := make([]string, 0)
+		for _, p := range mainStat.Producers {
+			bytesRecv += p.BytesRecv
+			bytesSend += p.BytesSend
+			for _, m := range p.Medias {
+				if _, seen := mediaSet[m]; !seen {
+					mediaSet[m] = struct{}{}
+					medias = append(medias, m)
+				}
+			}
+		}
+
+		camsOut = append(camsOut, map[string]any{
+			"id":                   c.ID,
+			"slug":                 c.Slug,
+			"name":                 c.Name,
+			"provider":             c.Provider,
+			"model":                c.Model,
+			"enabled":              c.Enabled,
+			"online":               c.Online,
+			"running":              rt.Running,
+			"error":                rt.Error,
+			"stream_backend":       c.Metadata["stream_backend"],
+			"main_stream_redacted": logging.RedactURL(c.MainStreamURL),
+			"sub_stream_redacted":  logging.RedactURL(c.SubStreamURL),
+			"onvif_url":            rt.ONVIFURL,
+			"rtsp_main_url":        rt.RTSPMainURL,
+			"discovery_hidden":     c.DiscoveryHidden,
+			"adopted_by":           c.AdoptedBy,
+			"main_producers":       len(mainStat.Producers),
+			"main_consumers":       len(mainStat.Consumers),
+			"sub_consumers":        len(subStat.Consumers),
+			"bytes_recv":           bytesRecv,
+			"bytes_send":           bytesSend,
+			"active_medias":        medias,
+			"last_snapshot_error":  s.go2rtc.Client().LastSnapshotError(mainName),
+		})
+	}
+
+	debugMode := settings.DebugMode
+	var uptimeSec int64
+	recentLogs := []logging.LogEntry{}
+	if s.logMgr != nil {
+		debugMode = s.logMgr.IsDebug()
+		uptimeSec = s.logMgr.UptimeSeconds()
+		recentLogs = s.logMgr.Lines("", lines)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"timestamp":      time.Now().UTC().Format(time.RFC3339),
+		"uptime_seconds": uptimeSec,
+		"debug_mode":     debugMode,
+		"go2rtc": map[string]any{
+			"healthy":      healthy,
+			"running":      running,
+			"error":        g2rErr,
+			"streams_err":  streamsErrMsg,
+			"stream_count": len(rawStreams),
+		},
+		"settings":    redactedSettings,
+		"accounts":    accsOut,
+		"cameras":     camsOut,
+		"recent_logs": recentLogs,
+	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	lines := parseBoundedInt(r.URL.Query().Get("lines"), 200, 500)
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+
+	debugMode := s.store.Settings().DebugMode
+	entries := []logging.LogEntry{}
+	if s.logMgr != nil {
+		debugMode = s.logMgr.IsDebug()
+		entries = s.logMgr.Lines(source, lines)
+	}
+
+	if format == "text" || (format == "" && strings.Contains(r.Header.Get("Accept"), "text/plain")) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		for _, e := range entries {
+			_, _ = fmt.Fprintf(w, "%s [%s] %s\n", e.Timestamp, e.Source, e.Line)
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"debug_mode": debugMode,
+		"lines":      entries,
+	})
+}
+
+func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cam, err := s.store.GetCamera(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "camera not found")
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+
+	out := map[string]any{
+		"camera_id":            cam.ID,
+		"name":                 cam.Name,
+		"slug":                 cam.Slug,
+		"provider":             cam.Provider,
+		"model":                cam.Model,
+		"stream_backend":       cam.Metadata["stream_backend"],
+		"main_stream_redacted": logging.RedactURL(cam.MainStreamURL),
+	}
+
+	if cam.Provider == "wyze" && (cam.Metadata["stream_backend"] == "native-kvs" || strings.Contains(cam.MainStreamURL, "/api/wyze/signaling/")) {
+		mac := normalizeMAC(cam.ProviderDeviceID)
+		if mac == "" {
+			mac = normalizeMAC(cam.SerialNumber)
+		}
+		out["wyze_mac"] = mac
+		sigStart := time.Now()
+		var acc config.Account
+		foundAcc := false
+		if cam.AccountID != "" {
+			if candidate, getErr := s.store.GetAccount(cam.AccountID); getErr == nil {
+				acc = candidate
+				foundAcc = true
+			}
+		}
+		if !foundAcc {
+			for _, candidate := range s.store.ListAccounts() {
+				if candidate.Provider == "wyze" {
+					acc = candidate
+					foundAcc = true
+					break
+				}
+			}
+		}
+		if !foundAcc {
+			out["signaling_ok"] = false
+			out["signaling_error"] = "wyze account not found"
+		} else if prov, perr := s.providers.Get("wyze"); perr != nil {
+			out["signaling_ok"] = false
+			out["signaling_error"] = perr.Error()
+		} else if signaler, ok := prov.(kvsSignaler); !ok {
+			out["signaling_ok"] = false
+			out["signaling_error"] = "wyze provider does not support KVS signaling"
+		} else {
+			sig, updated, serr := signaler.GetKVSSignaling(probeCtx, acc.Credentials, acc.Tokens, mac)
+			out["signaling_elapsed_ms"] = time.Since(sigStart).Milliseconds()
+			out["tokens_refreshed"] = updated
+			if updated {
+				_, _ = s.store.UpsertAccount(acc)
+			}
+			if serr != nil {
+				out["signaling_ok"] = false
+				out["signaling_error"] = serr.Error()
+			} else {
+				sigHost := ""
+				if u, uerr := url.Parse(sig.SignalingURL); uerr == nil {
+					sigHost = u.Host
+				}
+				out["signaling_ok"] = true
+				out["signaling_host"] = sigHost
+				out["ice_servers"] = len(sig.Servers)
+			}
+		}
+	}
+
+	snapStart := time.Now()
+	img, snapErr := s.go2rtc.Client().GetSnapshot(probeCtx, cam.Slug+"_main")
+	out["snapshot_elapsed_ms"] = time.Since(snapStart).Milliseconds()
+	if snapErr != nil {
+		out["snapshot_ok"] = false
+		out["snapshot_error"] = snapErr.Error()
+	} else {
+		out["snapshot_ok"] = true
+		out["snapshot_bytes"] = len(img)
+	}
+
+	stCtx, stCancel := context.WithTimeout(r.Context(), 3*time.Second)
+	streamMap, stErr := s.go2rtc.Client().ListStreamStatus(stCtx)
+	stCancel()
+	if stErr != nil {
+		out["go2rtc_streams_error"] = stErr.Error()
+	} else {
+		streamsOut := map[string]go2rtc.StreamStatus{}
+		if stMain, ok := streamMap[cam.Slug+"_main"]; ok {
+			streamsOut[cam.Slug+"_main"] = sanitizeStreamStatus(stMain)
+		}
+		if stSub, ok := streamMap[cam.Slug+"_sub"]; ok {
+			streamsOut[cam.Slug+"_sub"] = sanitizeStreamStatus(stSub)
+		}
+		out["go2rtc_streams"] = streamsOut
+	}
+
+	writeJSON(w, http.StatusOK, out)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

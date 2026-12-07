@@ -24,6 +24,9 @@ async function api(path, opts = {}) {
   return data;
 }
 
+let diagCache = null;
+let diagTimer = null;
+
 // Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -31,6 +34,9 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "diagnostics") {
+      loadDiagnostics();
+    }
   });
 });
 
@@ -229,6 +235,8 @@ function fillSettings(s) {
   $("setOnvifUser").value = s.default_onvif_user || "onvif";
   $("setOnvifPass").value = s.default_onvif_pass || "onvif1234";
   $("setWsDiscovery").checked = !s.ws_discovery_disabled;
+  $("setDebugMode").checked = !!s.debug_mode;
+  if ($("diagDebugToggle")) $("diagDebugToggle").checked = !!s.debug_mode;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -680,6 +688,7 @@ $("settingsForm").addEventListener("submit", async (e) => {
         default_onvif_user: $("setOnvifUser").value.trim(),
         default_onvif_pass: $("setOnvifPass").value.trim(),
         ws_discovery_disabled: !$("setWsDiscovery").checked,
+        debug_mode: $("setDebugMode").checked,
       }),
     });
     toast("Settings saved & cameras reconciled");
@@ -713,5 +722,123 @@ async function runSelfTest(id) {
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
+
+// Diagnostics & Debug Mode
+async function loadDiagnostics() {
+  const feedsEl = $("diagFeeds");
+  const logsEl = $("diagLogs");
+  const source = $("diagLogSource") ? $("diagLogSource").value : "all";
+  try {
+    const [diag, logsData] = await Promise.all([
+      api("/api/diagnostics?lines=200"),
+      api(`/api/logs?lines=250&source=${encodeURIComponent(source)}`),
+    ]);
+    diagCache = diag;
+    if ($("diagDebugToggle")) $("diagDebugToggle").checked = !!diag.debug_mode;
+    if ($("setDebugMode")) $("setDebugMode").checked = !!diag.debug_mode;
+
+    const cams = diag.cameras || [];
+    if (!cams.length) {
+      feedsEl.innerHTML = `<div class="muted">No cameras configured yet.</div>`;
+    } else {
+      feedsEl.innerHTML = `
+        <table class="diag-table">
+          <thead>
+            <tr>
+              <th>Camera</th>
+              <th>Backend</th>
+              <th>Producers / Consumers</th>
+              <th>RX / TX Bytes</th>
+              <th>Status / Last Error</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${cams.map((c) => {
+              const errText = c.last_snapshot_error || c.error || "";
+              const medias = (c.active_medias || []).join(", ");
+              return `
+                <tr>
+                  <td><strong>${esc(c.name)}</strong><div class="muted">${esc(c.provider.toUpperCase())} ${esc(c.model || "")}</div></td>
+                  <td><code>${esc(c.stream_backend || "--")}</code></td>
+                  <td>Main: ${c.main_producers}P / ${c.main_consumers}C<br>Sub: ${c.sub_consumers}C${medias ? `<div class="muted">${esc(medias)}</div>` : ""}</td>
+                  <td>${c.bytes_recv || 0} / ${c.bytes_send || 0}</td>
+                  <td>${errText ? `<span style="color:var(--err)">${esc(errText)}</span>` : `<span class="badge ok">${c.running ? "Healthy" : "Stopped"}</span>`}</td>
+                  <td><button class="btn sm primary" data-probe="${esc(c.id)}">Probe Feed</button></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      `;
+      feedsEl.querySelectorAll("[data-probe]").forEach((btn) => {
+        btn.addEventListener("click", () => probeFeed(btn.dataset.probe, btn));
+      });
+    }
+
+    const entries = logsData.lines || [];
+    logsEl.textContent = entries.length
+      ? entries.map((e) => `${e.timestamp} [${e.source}] ${e.line}`).join("\n")
+      : "(No buffered logs yet)";
+    logsEl.scrollTop = logsEl.scrollHeight;
+  } catch (err) {
+    toast("Failed to load diagnostics: " + err.message, true);
+  }
+}
+
+async function probeFeed(id, btn) {
+  const outEl = $("diagProbeOutput");
+  btn.disabled = true;
+  outEl.classList.remove("hidden");
+  outEl.textContent = "Running live signaling + go2rtc snapshot probe (up to ~20s)...";
+  try {
+    const res = await api(`/api/cameras/${id}/probe-stream`, { method: "POST" });
+    outEl.textContent = JSON.stringify(res, null, 2);
+    await loadDiagnostics();
+  } catch (err) {
+    outEl.textContent = "Probe failed: " + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnDiagRefresh").addEventListener("click", loadDiagnostics);
+$("diagLogSource").addEventListener("change", loadDiagnostics);
+$("diagDebugToggle").addEventListener("change", async () => {
+  const enabled = $("diagDebugToggle").checked;
+  try {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({ debug_mode: enabled }) });
+    toast(`Debug mode ${enabled ? "enabled" : "disabled"}`);
+    await loadDiagnostics();
+  } catch (err) {
+    toast("Failed to toggle debug mode: " + err.message, true);
+  }
+});
+$("btnCopyDiag").addEventListener("click", async () => {
+  try {
+    const data = diagCache || await api("/api/diagnostics?lines=200");
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+    toast("Copied redacted diagnostics JSON");
+  } catch (err) {
+    toast("Copy failed: " + err.message, true);
+  }
+});
+$("btnCopyLogs").addEventListener("click", async () => {
+  await navigator.clipboard.writeText($("diagLogs").textContent || "");
+  toast("Copied recent logs");
+});
+$("diagAutoRefresh").addEventListener("change", () => {
+  if (diagTimer) {
+    clearInterval(diagTimer);
+    diagTimer = null;
+  }
+  if ($("diagAutoRefresh").checked) {
+    diagTimer = setInterval(() => {
+      if ($("tab-diagnostics").classList.contains("active")) {
+        loadDiagnostics();
+      }
+    }, 5000);
+  }
+});
 
 refreshAll();

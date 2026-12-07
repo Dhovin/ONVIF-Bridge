@@ -26,6 +26,7 @@
     <button class="tab active" data-tab="cameras">Cameras</button>
     <button class="tab" data-tab="accounts">Accounts</button>
     <button class="tab" data-tab="settings">Settings</button>
+    <button class="tab" data-tab="diagnostics">Diagnostics</button>
   </nav>
 
   <main class="container">
@@ -218,8 +219,55 @@
             <span>Enable WS-Discovery auto-broadcast (UDP 3702)</span>
           </label>
           <small class="muted" style="margin-top:-6px;">Adopted cameras automatically pause WS-Discovery to prevent duplicate UniFi Protect "Click to Adopt" prompts.</small>
+          <label class="checkbox-row">
+            <input type="checkbox" id="setDebugMode">
+            <span>Enable Debug Logging Mode (Bridge + embedded go2rtc)</span>
+          </label>
           <button type="submit" class="btn primary">Save &amp; Reconcile Cameras</button>
         </form>
+      </div>
+    </section>
+
+    <!-- DIAGNOSTICS TAB -->
+    <section id="tab-diagnostics" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Feed Status &amp; Diagnostics</h2>
+          <p class="muted">Inspect live Wyze KVS signaling, go2rtc stream producers/consumers, and redacted container logs. JSON API: <code>/api/diagnostics</code> &bull; <code>/api/logs</code></p>
+        </div>
+        <div class="actions">
+          <label class="checkbox-row" style="margin-right:8px;">
+            <input type="checkbox" id="diagDebugToggle">
+            <span>Debug Mode</span>
+          </label>
+          <button class="btn secondary" id="btnDiagRefresh">Refresh</button>
+          <button class="btn primary" id="btnCopyDiag">Copy Diagnostics JSON</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom: 18px;">
+        <h3>Live Feed Status</h3>
+        <div id="diagFeeds" class="stack"></div>
+        <pre id="diagProbeOutput" class="probe-pre hidden"></pre>
+      </div>
+
+      <div class="card">
+        <div class="panel-header" style="margin-bottom: 12px;">
+          <h3 style="margin:0;">Recent Logs (Redacted)</h3>
+          <div class="actions">
+            <select id="diagLogSource">
+              <option value="all">All Sources</option>
+              <option value="bridge">ONVIF Bridge</option>
+              <option value="go2rtc">go2rtc</option>
+            </select>
+            <label class="checkbox-row">
+              <input type="checkbox" id="diagAutoRefresh">
+              <span>Auto (5s)</span>
+            </label>
+            <button class="btn secondary sm" id="btnCopyLogs">Copy Logs</button>
+          </div>
+        </div>
+        <pre id="diagLogs" class="log-box">Loading logs...</pre>
       </div>
     </section>
   </main>

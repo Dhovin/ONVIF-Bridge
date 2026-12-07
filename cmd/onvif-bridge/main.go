@@ -12,6 +12,7 @@ import (
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
 	"github.com/onvif-bridge/onvif-bridge/internal/go2rtc"
+	"github.com/onvif-bridge/onvif-bridge/internal/logging"
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
@@ -23,8 +24,9 @@ import (
 )
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	boot := config.LoadBootstrap()
+	logMgr := logging.NewManager(boot.DebugMode, 500)
+	logger := slog.New(slog.NewTextHandler(logMgr.SlogWriter(os.Stdout), &slog.HandlerOptions{Level: logMgr.Level}))
 
 	st, err := store.New(boot.DataDir, boot)
 	if err != nil {
@@ -32,12 +34,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	if boot.DebugMode && !st.Settings().DebugMode {
+		_, _ = st.UpdateSettings(func(cur *config.Settings) error {
+			cur.DebugMode = true
+			return nil
+		})
+	} else {
+		logMgr.SetDebug(st.Settings().DebugMode)
+	}
+
 	migrateLegacyWyzeCameras(st, boot.WebPort, logger)
+
+	logger.Info("ONVIF Bridge starting",
+		"accounts", len(st.ListAccounts()),
+		"cameras", len(st.ListCameras()),
+		"debug_mode", logMgr.IsDebug(),
+	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	g2rMgr := go2rtc.NewManager(boot, logger)
+	g2rMgr.SetOutputWriters(
+		logMgr.SubprocessWriter("go2rtc", os.Stdout),
+		logMgr.SubprocessWriter("go2rtc", os.Stderr),
+	)
 	if err := g2rMgr.Start(ctx, st.Snapshot()); err != nil {
 		logger.Error("failed to start go2rtc", "error", err)
 		os.Exit(1)
@@ -56,6 +77,7 @@ func main() {
 	}
 
 	webSrv := web.NewServer(st, g2rMgr, reg, onvifMgr, logger)
+	webSrv.SetLogManager(logMgr)
 	httpSrv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", boot.WebPort),
 		Handler:           webSrv.Handler(),

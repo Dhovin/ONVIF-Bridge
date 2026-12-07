@@ -26,6 +26,20 @@ type Client struct {
 
 	mu         sync.RWMutex
 	frameCache map[string]cachedFrame
+	lastErr    map[string]string
+}
+
+// StreamProducer describes one active upstream source/producer in go2rtc.
+type StreamProducer struct {
+	ID         int      `json:"id"`
+	FormatName string   `json:"format_name"`
+	Protocol   string   `json:"protocol"`
+	RemoteAddr string   `json:"remote_addr"`
+	URL        string   `json:"url"`
+	Source     string   `json:"source"`
+	Medias     []string `json:"medias"`
+	BytesRecv  int64    `json:"bytes_recv"`
+	BytesSend  int64    `json:"bytes_send"`
 }
 
 // StreamConsumer describes one active client consuming a go2rtc stream.
@@ -36,6 +50,12 @@ type StreamConsumer struct {
 	UserAgent  string `json:"user_agent"`
 }
 
+// StreamStatus holds producers and consumers for one named go2rtc stream.
+type StreamStatus struct {
+	Producers []StreamProducer `json:"producers"`
+	Consumers []StreamConsumer `json:"consumers"`
+}
+
 // NewClient creates a go2rtc API client targeting baseURL (e.g. http://127.0.0.1:1984).
 func NewClient(baseURL string) *Client {
 	return &Client{
@@ -44,6 +64,7 @@ func NewClient(baseURL string) *Client {
 			Timeout: 22 * time.Second,
 		},
 		frameCache: make(map[string]cachedFrame),
+		lastErr:    make(map[string]string),
 	}
 }
 
@@ -90,8 +111,8 @@ func (c *Client) GetStreams(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
-// ListStreamConsumers queries /api/streams and returns active consumers keyed by stream name.
-func (c *Client) ListStreamConsumers(ctx context.Context) (map[string][]StreamConsumer, error) {
+// ListStreamStatus queries /api/streams and returns structured producers and consumers per stream.
+func (c *Client) ListStreamStatus(ctx context.Context) (map[string]StreamStatus, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/streams", nil)
 	if err != nil {
 		return nil, err
@@ -104,19 +125,33 @@ func (c *Client) ListStreamConsumers(ctx context.Context) (map[string][]StreamCo
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("go2rtc /api/streams returned %d", resp.StatusCode)
 	}
-	var raw map[string]struct {
-		Consumers []StreamConsumer `json:"consumers"`
-	}
+	var raw map[string]StreamStatus
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, err
 	}
-	out := make(map[string][]StreamConsumer, len(raw))
-	for name, info := range raw {
+	return raw, nil
+}
+
+// ListStreamConsumers queries /api/streams and returns active consumers keyed by stream name.
+func (c *Client) ListStreamConsumers(ctx context.Context) (map[string][]StreamConsumer, error) {
+	all, err := c.ListStreamStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]StreamConsumer, len(all))
+	for name, info := range all {
 		if len(info.Consumers) > 0 {
 			out[name] = info.Consumers
 		}
 	}
 	return out, nil
+}
+
+// LastSnapshotError returns the most recent snapshot error recorded for streamName (or empty if healthy).
+func (c *Client) LastSnapshotError(streamName string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastErr[streamName]
 }
 
 // PutStream registers or updates a stream in go2rtc via PUT /api/streams.
@@ -237,22 +272,32 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 	}
 
 	if err != nil {
+		c.setLastSnapshotErr(streamName, err.Error())
 		if ok && len(cached.data) > 0 {
 			return cached.data, nil
 		}
 		return nil, err
 	}
 	if len(data) == 0 {
+		errMsg := "empty snapshot returned by go2rtc"
+		c.setLastSnapshotErr(streamName, errMsg)
 		if ok && len(cached.data) > 0 {
 			return cached.data, nil
 		}
-		return nil, fmt.Errorf("empty snapshot returned by go2rtc")
+		return nil, fmt.Errorf("%s", errMsg)
 	}
 
 	c.mu.Lock()
 	c.frameCache[streamName] = cachedFrame{data: data, fetchedAt: time.Now()}
+	delete(c.lastErr, streamName)
 	c.mu.Unlock()
 	return data, nil
+}
+
+func (c *Client) setLastSnapshotErr(streamName, msg string) {
+	c.mu.Lock()
+	c.lastErr[streamName] = msg
+	c.mu.Unlock()
 }
 
 func (c *Client) fetchFrameOnce(ctx context.Context, streamName string) ([]byte, int, error) {

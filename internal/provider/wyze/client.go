@@ -470,6 +470,9 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		baseURL = DefaultWebRTCBaseURL
 	}
 	endpoint := fmt.Sprintf("%s/signaling/device/%s?use_trickle=true", baseURL, url.PathEscape(cleanMAC))
+	start := time.Now()
+	slog.Debug("requesting wyze KVS signaling", "mac", cleanMAC, "endpoint", endpoint)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -483,12 +486,14 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
+		slog.Warn("wyze KVS signaling transport error", "mac", cleanMAC, "elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		return nil, fmt.Errorf("wyze KVS signaling request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		slog.Warn("wyze KVS signaling response read failed", "mac", cleanMAC, "http_status", resp.StatusCode, "error", err)
 		return nil, fmt.Errorf("read wyze KVS signaling response: %w", err)
 	}
 
@@ -496,13 +501,16 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 	case http.StatusTooManyRequests:
 		return nil, formatRateLimitError("kvs_signaling", resp, respBytes)
 	case http.StatusUnauthorized:
+		slog.Warn("wyze KVS signaling unauthorized; token expired", "mac", cleanMAC, "http_status", resp.StatusCode)
 		return nil, ErrTokenExpired
 	case http.StatusNotFound:
+		slog.Warn("wyze camera does not support KVS WebRTC signaling", "mac", cleanMAC, "http_status", resp.StatusCode)
 		return nil, ErrKVSNotSupported
 	}
 
 	var raw map[string]any
 	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		slog.Warn("wyze KVS signaling invalid JSON response", "mac", cleanMAC, "http_status", resp.StatusCode, "error", err)
 		return nil, fmt.Errorf("decode wyze KVS signaling (HTTP %d): %w", resp.StatusCode, err)
 	}
 
@@ -511,6 +519,7 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		codeStr = anyToCodeString(raw["errorCode"])
 	}
 	if codeStr == "2001" || codeStr == "1001" {
+		slog.Warn("wyze KVS signaling returned expired token code", "mac", cleanMAC, "code", codeStr)
 		return nil, ErrTokenExpired
 	}
 	if codeStr != "" && codeStr != "0" && codeStr != "1" {
@@ -521,6 +530,7 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		if msg == "" {
 			msg = codeStr
 		}
+		slog.Warn("wyze KVS signaling error code", "mac", cleanMAC, "http_status", resp.StatusCode, "code", codeStr, "msg", msg)
 		return nil, fmt.Errorf("wyze KVS signaling error %s: %s", codeStr, msg)
 	}
 	if resp.StatusCode >= 400 {
@@ -531,6 +541,7 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		if msg == "" {
 			msg = strings.TrimSpace(string(respBytes))
 		}
+		slog.Warn("wyze KVS signaling HTTP error", "mac", cleanMAC, "http_status", resp.StatusCode, "msg", msg)
 		return nil, fmt.Errorf("wyze KVS signaling HTTP %d: %s", resp.StatusCode, msg)
 	}
 
@@ -540,11 +551,13 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 	}
 	results, ok := payload["results"].(map[string]any)
 	if !ok || results == nil {
+		slog.Warn("wyze KVS signaling response missing results object", "mac", cleanMAC, "http_status", resp.StatusCode)
 		return nil, errors.New("wyze KVS signaling response missing results object")
 	}
 
 	rawSigURL := anyToString(results["signalingUrl"])
 	if rawSigURL == "" {
+		slog.Warn("wyze KVS signaling response missing signalingUrl", "mac", cleanMAC, "http_status", resp.StatusCode)
 		return nil, errors.New("wyze KVS signaling response missing signalingUrl")
 	}
 	// Preserve '+' in AWS SigV4 URLs by using url.PathUnescape rather than url.QueryUnescape.
@@ -572,6 +585,17 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 			servers = append(servers, copied)
 		}
 	}
+
+	sigHost := ""
+	if su, uerr := url.Parse(sigURL); uerr == nil {
+		sigHost = su.Host
+	}
+	slog.Info("wyze KVS signaling succeeded",
+		"mac", cleanMAC,
+		"signaling_host", sigHost,
+		"ice_servers", len(servers),
+		"elapsed_ms", time.Since(start).Milliseconds(),
+	)
 
 	return &KVSSignalingResponse{
 		Result:       "ok",

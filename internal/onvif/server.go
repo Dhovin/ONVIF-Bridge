@@ -165,16 +165,27 @@ func (s *VirtualCameraServer) handleSOAP(w http.ResponseWriter, r *http.Request)
 	}
 
 	cam, settings := s.currentState()
+	remoteIP, _ := isLoopbackRemote(r.RemoteAddr)
 	user, pass := cam.EffectiveCredentials(settings)
 	if !ValidateSOAPAuth(r, body, action, user, pass, s.now().UTC()) {
+		if s.Logger != nil {
+			s.Logger.Warn("ONVIF SOAP authentication failed", "camera", cam.Name, "action", action, "remote_ip", remoteIP)
+		}
 		WriteSOAPFault(w, http.StatusUnauthorized, "ter:NotAuthorized", "invalid or missing ONVIF credentials")
 		return
 	}
 
 	respXML, status, ok := s.dispatchSOAP(cam, settings, action, bodyParams)
 	if !ok {
+		if s.Logger != nil {
+			s.Logger.Warn("ONVIF unsupported SOAP action", "camera", cam.Name, "action", action, "remote_ip", remoteIP)
+		}
 		WriteSOAPFault(w, http.StatusBadRequest, "ter:ActionNotSupported", "unsupported ONVIF action: "+action)
 		return
+	}
+
+	if s.Logger != nil {
+		s.Logger.Debug("ONVIF SOAP request", "camera", cam.Name, "action", action, "remote_ip", remoteIP, "status", status)
 	}
 
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
@@ -258,8 +269,12 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 
 func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	cam, settings := s.currentState()
+	remoteIP, _ := isLoopbackRemote(r.RemoteAddr)
 	user, pass := cam.EffectiveCredentials(settings)
 	if !ValidateHTTPAuth(r, user, pass) {
+		if s.Logger != nil {
+			s.Logger.Warn("ONVIF snapshot authentication failed", "camera", cam.Name, "remote_ip", remoteIP)
+		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="ONVIF Snapshot"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -277,13 +292,32 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 		streamName = cam.Slug + "_sub"
 	}
 
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
 	jpegBytes, err := s.Fetcher.GetSnapshot(ctx, streamName)
 	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Warn("ONVIF snapshot fetch failed",
+				"camera", cam.Name,
+				"stream", streamName,
+				"remote_ip", remoteIP,
+				"elapsed_ms", time.Since(start).Milliseconds(),
+				"error", err,
+			)
+		}
 		http.Error(w, "snapshot unavailable: "+err.Error(), http.StatusBadGateway)
 		return
+	}
+	if s.Logger != nil {
+		s.Logger.Debug("ONVIF snapshot served",
+			"camera", cam.Name,
+			"stream", streamName,
+			"remote_ip", remoteIP,
+			"bytes", len(jpegBytes),
+			"elapsed_ms", time.Since(start).Milliseconds(),
+		)
 	}
 
 	w.Header().Set("Content-Type", "image/jpeg")

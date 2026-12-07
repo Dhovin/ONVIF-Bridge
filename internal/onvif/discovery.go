@@ -55,11 +55,25 @@ func (d *DiscoveryResponder) SetTargets(list []DiscoveryTarget) {
 
 // AnnounceHello broadcasts a WS-Discovery Hello packet for a virtual camera.
 func (d *DiscoveryResponder) AnnounceHello(t DiscoveryTarget) {
+	if d.logger != nil {
+		d.logger.Debug("WS-Discovery Hello broadcast",
+			"camera", t.Camera.Name,
+			"uuid", t.Camera.UUID,
+			"xaddr", fmt.Sprintf("http://%s:%d/onvif/device_service", t.Endpoint.AdvertiseIP, t.Endpoint.ONVIFPort),
+		)
+	}
 	d.sendMulticast(BuildHelloXML(t.Camera, t.Endpoint))
 }
 
 // AnnounceBye broadcasts a WS-Discovery Bye packet when a virtual camera stops.
 func (d *DiscoveryResponder) AnnounceBye(t DiscoveryTarget) {
+	if d.logger != nil {
+		d.logger.Debug("WS-Discovery Bye broadcast",
+			"camera", t.Camera.Name,
+			"uuid", t.Camera.UUID,
+			"xaddr", fmt.Sprintf("http://%s:%d/onvif/device_service", t.Endpoint.AdvertiseIP, t.Endpoint.ONVIFPort),
+		)
+	}
 	d.sendMulticast(BuildByeXML(t.Camera, t.Endpoint))
 }
 
@@ -132,6 +146,10 @@ func (d *DiscoveryResponder) handleProbePacket(conn *net.UDPConn, src *net.UDPAd
 		targets = append(targets, t)
 	}
 	d.mu.RUnlock()
+
+	if d.logger != nil {
+		d.logger.Debug("WS-Discovery Probe received", "src", src.String(), "types", types, "targets", len(targets))
+	}
 
 	for i, t := range targets {
 		if i > 0 {
