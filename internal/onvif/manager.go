@@ -70,8 +70,26 @@ func (m *Manager) Start(ctx context.Context) error {
 // and network endpoints with the current persistent state in Store.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	st := m.store.Snapshot()
-	if _, err := m.go2rtc.WriteConfig(st); err != nil {
+	_, cfgChanged, err := m.go2rtc.SyncConfig(st)
+	if err != nil {
 		m.logger.Warn("failed to update go2rtc.yaml", "error", err)
+	}
+
+	anyNeedsReload := false
+	for _, c := range st.Cameras {
+		if c.Enabled && go2rtc.NeedsYAMLReload(c) {
+			anyNeedsReload = true
+			break
+		}
+	}
+
+	reloaded := false
+	if anyNeedsReload && cfgChanged {
+		if err := m.go2rtc.Reload(ctx, st); err != nil {
+			m.logger.Warn("go2rtc reload failed", "error", err)
+		} else {
+			reloaded = true
+		}
 	}
 
 	m.mu.Lock()
@@ -101,12 +119,10 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			continue
 		}
 
-		if go2rtc.NeedsYAMLReload(cam) {
-			if err := m.go2rtc.Reload(ctx, st); err != nil {
-				m.logger.Warn("go2rtc reload failed", "camera", cam.Name, "error", err)
+		if !reloaded && !go2rtc.NeedsYAMLReload(cam) {
+			if err := m.go2rtc.Client().SyncCamera(ctx, cam, st.Settings.Go2RTCRTSPPort); err != nil {
+				m.logger.Warn("go2rtc stream sync failed", "camera", cam.Name, "error", err)
 			}
-		} else if err := m.go2rtc.Client().SyncCamera(ctx, cam, st.Settings.Go2RTCRTSPPort); err != nil {
-			m.logger.Warn("go2rtc stream sync failed", "camera", cam.Name, "error", err)
 		}
 
 		existing, isRunning := m.running[cam.ID]

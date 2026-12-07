@@ -382,8 +382,15 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 				cam.Width = d.Width
 				cam.Height = d.Height
 			}
+			prevMigrated := cam.Metadata["nest_transcode_migrated"]
 			cam.Online = d.Online
 			cam.Metadata = cloneMap(d.Metadata)
+			if prevMigrated != "" {
+				if cam.Metadata == nil {
+					cam.Metadata = make(map[string]string)
+				}
+				cam.Metadata["nest_transcode_migrated"] = prevMigrated
+			}
 			s.state.Cameras[existingIdx] = cam
 			results = append(results, cloneCamera(cam))
 			continue
@@ -394,6 +401,15 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 		serial := strings.ToUpper(strings.ReplaceAll(d.HardwareMAC, ":", ""))
 		if serial == "" {
 			serial = strings.ToUpper(strings.ReplaceAll(vMAC, ":", ""))
+		}
+		codecMode := config.CodecPassthrough
+		meta := cloneMap(d.Metadata)
+		if providerType == "nest" {
+			codecMode = config.CodecTranscodeH264
+			if meta == nil {
+				meta = make(map[string]string)
+			}
+			meta["nest_transcode_migrated"] = "true"
 		}
 		cam := config.Camera{
 			ID:               id,
@@ -417,10 +433,10 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			SubHeight:        360,
 			FPS:              20,
 			AudioEnabled:     true,
-			CodecMode:        config.CodecPassthrough,
+			CodecMode:        codecMode,
 			Enabled:          true,
 			Online:           d.Online,
-			Metadata:         cloneMap(d.Metadata),
+			Metadata:         meta,
 		}
 		s.state.Cameras = append(s.state.Cameras, cam)
 		results = append(results, cloneCamera(cam))

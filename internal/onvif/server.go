@@ -271,11 +271,20 @@ func (s *VirtualCameraServer) handleSnapshot(w http.ResponseWriter, r *http.Requ
 	cam, settings := s.currentState()
 	remoteIP, _ := isLoopbackRemote(r.RemoteAddr)
 	user, pass := cam.EffectiveCredentials(settings)
-	if !ValidateHTTPAuth(r, user, pass) {
+	if ok, scheme, reason := ValidateHTTPAuthWithReason(r, user, pass); !ok {
 		if s.Logger != nil {
-			s.Logger.Warn("ONVIF snapshot authentication failed", "camera", cam.Name, "remote_ip", remoteIP)
+			if scheme == "none" {
+				s.Logger.Debug("ONVIF snapshot auth challenge sent", "camera", cam.Name, "remote_ip", remoteIP)
+			} else {
+				s.Logger.Warn("ONVIF snapshot authentication failed",
+					"camera", cam.Name,
+					"remote_ip", remoteIP,
+					"auth_scheme", scheme,
+					"reason", reason,
+				)
+			}
 		}
-		w.Header().Set("WWW-Authenticate", `Basic realm="ONVIF Snapshot"`)
+		WriteHTTPAuthChallenge(w, "ONVIF Snapshot")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

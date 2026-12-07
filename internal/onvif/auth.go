@@ -2,10 +2,14 @@ package onvif
 
 import (
 	"bytes"
+	"crypto/md5"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -155,17 +159,170 @@ func ValidateSOAPAuth(r *http.Request, body []byte, action, expectedUser, expect
 	return false
 }
 
-// ValidateHTTPAuth checks HTTP Basic authentication (used for snapshot endpoint).
+// ValidateHTTPAuth checks HTTP Basic or Digest authentication (used for snapshot endpoint).
 func ValidateHTTPAuth(r *http.Request, expectedUser, expectedPass string) bool {
+	ok, _, _ := ValidateHTTPAuthWithReason(r, expectedUser, expectedPass)
+	return ok
+}
+
+// ValidateHTTPAuthWithReason validates HTTP Basic or RFC 2617 Digest credentials and returns
+// the detected auth scheme and failure reason (without exposing secrets).
+func ValidateHTTPAuthWithReason(r *http.Request, expectedUser, expectedPass string) (bool, string, string) {
 	if expectedUser == "" && expectedPass == "" {
-		return true
+		return true, "none", ""
 	}
-	u, p, ok := r.BasicAuth()
-	if !ok {
-		return false
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if authHeader == "" {
+		return false, "none", "missing Authorization header"
 	}
-	return subtle.ConstantTimeCompare([]byte(u), []byte(expectedUser)) == 1 &&
-		subtle.ConstantTimeCompare([]byte(p), []byte(expectedPass)) == 1
+
+	lower := strings.ToLower(authHeader)
+	if strings.HasPrefix(lower, "basic ") {
+		u, p, ok := r.BasicAuth()
+		if !ok {
+			return false, "basic", "malformed Basic Authorization header"
+		}
+		if subtle.ConstantTimeCompare([]byte(u), []byte(expectedUser)) == 1 &&
+			subtle.ConstantTimeCompare([]byte(p), []byte(expectedPass)) == 1 {
+			return true, "basic", ""
+		}
+		return false, "basic", "invalid username or password"
+	}
+
+	if strings.HasPrefix(lower, "digest ") {
+		params := parseDigestParams(strings.TrimSpace(authHeader[len("digest "):]))
+		username := params["username"]
+		realm := params["realm"]
+		nonce := params["nonce"]
+		uri := params["uri"]
+		response := strings.ToLower(strings.TrimSpace(params["response"]))
+		qop := strings.ToLower(strings.TrimSpace(params["qop"]))
+		nc := params["nc"]
+		cnonce := params["cnonce"]
+		alg := strings.TrimSpace(params["algorithm"])
+
+		if username == "" || realm == "" || nonce == "" || uri == "" || response == "" {
+			return false, "digest", "missing required digest parameter"
+		}
+		if subtle.ConstantTimeCompare([]byte(username), []byte(expectedUser)) != 1 {
+			return false, "digest", "invalid username"
+		}
+		if uri != r.URL.RequestURI() && uri != r.URL.Path {
+			return false, "digest", "digest uri mismatch"
+		}
+
+		ha1 := md5Hex(username + ":" + realm + ":" + expectedPass)
+		switch {
+		case alg == "" || strings.EqualFold(alg, "MD5"):
+		case strings.EqualFold(alg, "MD5-sess"):
+			if cnonce == "" {
+				return false, "digest", "missing cnonce for MD5-sess"
+			}
+			ha1 = md5Hex(ha1 + ":" + nonce + ":" + cnonce)
+		default:
+			return false, "digest", "unsupported digest algorithm"
+		}
+
+		ha2 := md5Hex(r.Method + ":" + uri)
+		var expected string
+		if qop != "" {
+			if qop != "auth" {
+				return false, "digest", "unsupported digest qop"
+			}
+			if nc == "" || cnonce == "" {
+				return false, "digest", "missing nc or cnonce for qop=auth"
+			}
+			expected = md5Hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":" + qop + ":" + ha2)
+		} else {
+			expected = md5Hex(ha1 + ":" + nonce + ":" + ha2)
+		}
+
+		if subtle.ConstantTimeCompare([]byte(response), []byte(expected)) != 1 {
+			return false, "digest", "invalid digest response"
+		}
+		return true, "digest", ""
+	}
+
+	scheme := authHeader
+	if idx := strings.IndexAny(authHeader, " \t"); idx > 0 {
+		scheme = authHeader[:idx]
+	}
+	return false, strings.ToLower(scheme), "unsupported Authorization scheme"
+}
+
+// WriteHTTPAuthChallenge adds RFC 2617 Digest and Basic WWW-Authenticate headers.
+func WriteHTTPAuthChallenge(w http.ResponseWriter, realm string) {
+	nonceBuf := make([]byte, 16)
+	var nonce string
+	if _, err := rand.Read(nonceBuf); err == nil {
+		nonce = hex.EncodeToString(nonceBuf)
+	} else {
+		nonce = md5Hex(fmt.Sprintf("%d", time.Now().UnixNano()))
+	}
+	opaque := md5Hex("onvif-bridge:" + realm)
+	w.Header().Add("WWW-Authenticate", fmt.Sprintf(`Digest realm="%s", qop="auth", nonce="%s", opaque="%s", algorithm=MD5`, realm, nonce, opaque))
+	w.Header().Add("WWW-Authenticate", fmt.Sprintf(`Basic realm="%s"`, realm))
+}
+
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseDigestParams(raw string) map[string]string {
+	out := make(map[string]string)
+	n := len(raw)
+	i := 0
+	for i < n {
+		for i < n && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		eq := strings.IndexByte(raw[i:], '=')
+		if eq < 0 {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(raw[i : i+eq]))
+		i += eq + 1
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		var val string
+		if i < n && raw[i] == '"' {
+			i++
+			var sb strings.Builder
+			for i < n {
+				if raw[i] == '\\' && i+1 < n {
+					i++
+					sb.WriteByte(raw[i])
+					i++
+					continue
+				}
+				if raw[i] == '"' {
+					i++
+					break
+				}
+				sb.WriteByte(raw[i])
+				i++
+			}
+			val = sb.String()
+		} else {
+			comma := strings.IndexByte(raw[i:], ',')
+			if comma < 0 {
+				val = strings.TrimSpace(raw[i:])
+				i = n
+			} else {
+				val = strings.TrimSpace(raw[i : i+comma])
+				i += comma + 1
+			}
+		}
+		if key != "" {
+			out[key] = val
+		}
+	}
+	return out
 }
 
 func parseONVIFTime(raw string) (time.Time, error) {

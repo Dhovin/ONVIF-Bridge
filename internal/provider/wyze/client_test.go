@@ -416,7 +416,7 @@ func TestGetKVSSignaling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetKVSSignaling failed: %v", err)
 	}
-	if sig.Result != "ok" || sig.ClientID != wyzePhoneID || sig.Cam != "80482C28CE69" {
+	if sig.Result != "ok" || sig.ClientID == "" || sig.Cam != "80482C28CE69" {
 		t.Fatalf("unexpected signaling envelope: %+v", sig)
 	}
 	wantURL := "wss://example.kinesisvideo.us-west-2.amazonaws.com/?X-Amz-Signature=abc+def="
@@ -624,5 +624,47 @@ func TestMigrateLegacyCamera(t *testing.T) {
 	migrated2, changed2 := MigrateLegacyCamera(migrated, map[string]string{}, 8080)
 	if !changed2 || migrated2.MainStreamURL != "webrtc:http://127.0.0.1:8080/api/wyze/signaling/80482C28CE69?kvs#format=wyze" {
 		t.Fatalf("expected native-kvs port update, changed=%v cam=%+v", changed2, migrated2)
+	}
+}
+
+func TestKVSSignalingClientIDExtractionAndFallback(t *testing.T) {
+	mode := "with_query_client_id"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sigURL := "wss://v-abc.kinesisvideo.us-west-2.amazonaws.com/?X-Amz-ClientId=session-uuid-123_userid_abc&X-Amz-Expires=43200"
+		if mode == "without_query_client_id" {
+			sigURL = "wss://v-abc.kinesisvideo.us-west-2.amazonaws.com/?X-Amz-Expires=43200"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": "1",
+			"results": map[string]any{
+				"signalingUrl": sigURL,
+				"servers":      []any{},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.WebRTCBaseURL = srv.URL
+
+	sig1, err := client.GetKVSSignaling(context.Background(), "tok", "80482C28CE69")
+	if err != nil {
+		t.Fatalf("GetKVSSignaling with X-Amz-ClientId failed: %v", err)
+	}
+	if sig1.ClientID != "session-uuid-123_userid_abc" {
+		t.Fatalf("expected extracted X-Amz-ClientId, got %q", sig1.ClientID)
+	}
+
+	mode = "without_query_client_id"
+	sig2, err := client.GetKVSSignaling(context.Background(), "tok", "80482C28CE69")
+	if err != nil {
+		t.Fatalf("GetKVSSignaling fallback 1 failed: %v", err)
+	}
+	sig3, err := client.GetKVSSignaling(context.Background(), "tok", "80482C28CE69")
+	if err != nil {
+		t.Fatalf("GetKVSSignaling fallback 2 failed: %v", err)
+	}
+	if sig2.ClientID == "" || sig2.ClientID == wyzePhoneID || sig2.ClientID == sig3.ClientID {
+		t.Fatalf("expected unique non-static fallback UUID ClientIds, got %q and %q", sig2.ClientID, sig3.ClientID)
 	}
 }

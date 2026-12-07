@@ -2,7 +2,9 @@ package onvif
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -366,5 +368,94 @@ func TestRemoteAdoptionTriggersDiscoveryCallback(t *testing.T) {
 	srv.Handler().ServeHTTP(discRec2, discReq2)
 	if discRec2.Code != http.StatusOK || !strings.Contains(discRec2.Body.String(), "<tds:DiscoveryMode>NonDiscoverable</tds:DiscoveryMode>") {
 		t.Fatalf("expected NonDiscoverable mode after adoption, got status=%d body=%s", discRec2.Code, discRec2.Body.String())
+	}
+}
+
+func TestSnapshotHTTPDigestAndBasicAuth(t *testing.T) {
+	settings := testSettings()
+	cam := testCamera("1", "office", "02:aa:bb:cc:dd:09", 8004)
+	ep := netmgr.CameraEndpoint{BindIP: "127.0.0.1", AdvertiseIP: "127.0.0.1", ONVIFPort: 8004, RTSPHost: "127.0.0.1", RTSPPort: 8554, VirtualMAC: cam.VirtualMAC}
+	srv := NewVirtualCameraServer(cam, settings, ep, fakeSnapshotFetcher{}, nil)
+
+	// 1. Unauthenticated request returns 401 with BOTH Digest and Basic WWW-Authenticate headers.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/onvif/snapshot/profile_1", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated snapshot, got %d", unauthRec.Code)
+	}
+	challenges := unauthRec.Header().Values("WWW-Authenticate")
+	var digestChallenge string
+	hasBasic := false
+	for _, ch := range challenges {
+		if strings.HasPrefix(ch, "Digest ") {
+			digestChallenge = ch
+		}
+		if strings.HasPrefix(ch, "Basic ") {
+			hasBasic = true
+		}
+	}
+	if digestChallenge == "" || !hasBasic {
+		t.Fatalf("expected both Digest and Basic challenges, got %+v", challenges)
+	}
+
+	params := parseDigestParams(strings.TrimPrefix(digestChallenge, "Digest "))
+	digestSum := func(s string) string {
+		h := md5.Sum([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+
+	ha1 := digestSum("onvif:" + params["realm"] + ":secretpass")
+	ha2 := digestSum("GET:/onvif/snapshot/profile_1")
+
+	// 2. Valid HTTP Digest with qop="auth".
+	nc := "00000001"
+	cnonce := "abc123cnonce"
+	respAuth := digestSum(ha1 + ":" + params["nonce"] + ":" + nc + ":" + cnonce + ":auth:" + ha2)
+	authReq := httptest.NewRequest(http.MethodGet, "/onvif/snapshot/profile_1", nil)
+	authReq.Header.Set("Authorization", fmt.Sprintf(
+		`Digest username="onvif", realm="%s", nonce="%s", uri="/onvif/snapshot/profile_1", response="%s", qop=auth, nc=%s, cnonce="%s", algorithm=MD5`,
+		params["realm"], params["nonce"], respAuth, nc, cnonce,
+	))
+	authRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid Digest qop=auth, got %d", authRec.Code)
+	}
+
+	// 3. Valid HTTP Digest without qop (RFC 2069 compatibility).
+	respLegacy := digestSum(ha1 + ":" + params["nonce"] + ":" + ha2)
+	legacyReq := httptest.NewRequest(http.MethodGet, "/onvif/snapshot/profile_1", nil)
+	legacyReq.Header.Set("Authorization", fmt.Sprintf(
+		`Digest username="onvif", realm="%s", nonce="%s", uri="/onvif/snapshot/profile_1", response="%s"`,
+		params["realm"], params["nonce"], respLegacy,
+	))
+	legacyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid Digest without qop, got %d", legacyRec.Code)
+	}
+
+	// 4. Wrong password fails Digest auth.
+	badHA1 := digestSum("onvif:" + params["realm"] + ":wrongpass")
+	badResp := digestSum(badHA1 + ":" + params["nonce"] + ":" + nc + ":" + cnonce + ":auth:" + ha2)
+	badReq := httptest.NewRequest(http.MethodGet, "/onvif/snapshot/profile_1", nil)
+	badReq.Header.Set("Authorization", fmt.Sprintf(
+		`Digest username="onvif", realm="%s", nonce="%s", uri="/onvif/snapshot/profile_1", response="%s", qop=auth, nc=%s, cnonce="%s"`,
+		params["realm"], params["nonce"], badResp, nc, cnonce,
+	))
+	badRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong Digest password, got %d", badRec.Code)
+	}
+
+	// 5. HTTP Basic still works cleanly.
+	basicReq := httptest.NewRequest(http.MethodGet, "/onvif/snapshot/profile_1", nil)
+	basicReq.SetBasicAuth("onvif", "secretpass")
+	basicRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(basicRec, basicReq)
+	if basicRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid Basic auth, got %d", basicRec.Code)
 	}
 }

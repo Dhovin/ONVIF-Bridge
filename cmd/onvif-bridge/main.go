@@ -44,6 +44,7 @@ func main() {
 	}
 
 	migrateLegacyWyzeCameras(st, boot.WebPort, logger)
+	migrateNestCameras(st, logger)
 
 	logger.Info("ONVIF Bridge starting",
 		"accounts", len(st.ListAccounts()),
@@ -127,5 +128,28 @@ func migrateLegacyWyzeCameras(st *store.Store, webPort int, logger *slog.Logger)
 			continue
 		}
 		logger.Info("migrated Wyze camera to built-in KVS WebRTC", "camera", migrated.Name, "model", migrated.Model)
+	}
+}
+
+func migrateNestCameras(st *store.Store, logger *slog.Logger) {
+	for _, cam := range st.ListCameras() {
+		if cam.Provider != "nest" || cam.CodecMode != config.CodecPassthrough {
+			continue
+		}
+		if cam.Metadata != nil && cam.Metadata["nest_transcode_migrated"] == "true" {
+			continue
+		}
+		if _, err := st.UpdateCamera(cam.ID, func(c *config.Camera) error {
+			c.CodecMode = config.CodecTranscodeH264
+			if c.Metadata == nil {
+				c.Metadata = make(map[string]string)
+			}
+			c.Metadata["nest_transcode_migrated"] = "true"
+			return nil
+		}); err != nil {
+			logger.Warn("failed to migrate Google Nest camera to transcoding", "camera", cam.Name, "error", err)
+			continue
+		}
+		logger.Info("migrated Google Nest camera to H.264/AAC transcoding", "camera", cam.Name, "model", cam.Model)
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 var (
@@ -600,10 +602,19 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 	return &KVSSignalingResponse{
 		Result:       "ok",
 		Cam:          cleanMAC,
-		ClientID:     wyzePhoneID,
+		ClientID:     extractKVSClientID(sigURL),
 		SignalingURL: sigURL,
 		Servers:      servers,
 	}, nil
+}
+
+func extractKVSClientID(sigURL string) string {
+	if u, err := url.Parse(sigURL); err == nil {
+		if cid := strings.TrimSpace(u.Query().Get("X-Amz-ClientId")); cid != "" {
+			return cid
+		}
+	}
+	return uuid.NewString()
 }
 
 func anyToString(v any) string {

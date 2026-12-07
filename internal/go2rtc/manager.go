@@ -1,6 +1,7 @@
 package go2rtc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -44,16 +45,17 @@ type Manager struct {
 	client *Client
 	logger *slog.Logger
 
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	running     bool
-	lastErr     string
-	reloading   bool
-	reloadDone  chan struct{}
-	parentCtx   context.Context
-	hasLocalBin bool
-	stdout      io.Writer
-	stderr      io.Writer
+	mu             sync.Mutex
+	cmd            *exec.Cmd
+	running        bool
+	lastErr        string
+	reloading      bool
+	reloadDone     chan struct{}
+	parentCtx      context.Context
+	hasLocalBin    bool
+	lastConfigYAML []byte
+	stdout         io.Writer
+	stderr         io.Writer
 }
 
 // SetOutputWriters sets optional stdout/stderr writers for the supervised go2rtc child process.
@@ -84,6 +86,13 @@ func (m *Manager) Client() *Client {
 
 // WriteConfig serializes go2rtc.yaml inside DataDir from the current application state.
 func (m *Manager) WriteConfig(st config.State) (string, error) {
+	cfgPath, _, err := m.SyncConfig(st)
+	return cfgPath, err
+}
+
+// SyncConfig serializes go2rtc.yaml inside DataDir, writes it only when the content
+// changed or the file is missing, and reports whether the configuration changed.
+func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	var cfg go2rtcConfig
 	cfg.API.Listen = fmt.Sprintf("127.0.0.1:%d", m.boot.Go2RTCAPIPort)
 	cfg.RTSP.Listen = fmt.Sprintf(":%d", st.Settings.Go2RTCRTSPPort)
@@ -118,16 +127,8 @@ func (m *Manager) WriteConfig(st config.State) (string, error) {
 	}
 	streams := make(map[string]string)
 	for _, cam := range st.Cameras {
-		if !cam.Enabled {
-			continue
-		}
-		if cam.MainStreamURL != "" {
-			streams[cam.Slug+"_main"] = BuildStreamSource(cam.MainStreamURL, cam.CodecMode, cam.AudioEnabled)
-		}
-		if cam.SubStreamURL != "" {
-			streams[cam.Slug+"_sub"] = BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
-		} else if cam.MainStreamURL != "" {
-			streams[cam.Slug+"_sub"] = fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
+		for k, v := range BuildCameraStreams(cam, rtspPort) {
+			streams[k] = v
 		}
 	}
 	if len(streams) > 0 {
@@ -136,13 +137,32 @@ func (m *Manager) WriteConfig(st config.State) (string, error) {
 
 	raw, err := yaml.Marshal(&cfg)
 	if err != nil {
-		return "", fmt.Errorf("marshal go2rtc.yaml: %w", err)
+		return "", false, fmt.Errorf("marshal go2rtc.yaml: %w", err)
 	}
 	cfgPath := filepath.Join(m.boot.DataDir, "go2rtc.yaml")
-	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
-		return "", fmt.Errorf("write go2rtc.yaml: %w", err)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	prev := m.lastConfigYAML
+	_, statErr := os.Stat(cfgPath)
+	fileExists := statErr == nil
+	if prev == nil && fileExists {
+		if diskBytes, rerr := os.ReadFile(cfgPath); rerr == nil {
+			prev = diskBytes
+		}
 	}
-	return cfgPath, nil
+
+	changed := prev == nil || !bytes.Equal(prev, raw)
+	if changed || !fileExists {
+		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+			return "", false, fmt.Errorf("write go2rtc.yaml: %w", err)
+		}
+		m.lastConfigYAML = append([]byte(nil), raw...)
+	} else if m.lastConfigYAML == nil {
+		m.lastConfigYAML = append([]byte(nil), prev...)
+	}
+	return cfgPath, changed, nil
 }
 
 // Start launches and supervises go2rtc until ctx is cancelled.
@@ -215,12 +235,15 @@ func (m *Manager) Reload(ctx context.Context, st config.State) error {
 	return nil
 }
 
-// NeedsYAMLReload reports whether a stream URL uses a local trusted producer (exec:/ffmpeg:)
+// NeedsYAMLReload reports whether a camera uses a local trusted producer (exec:/ffmpeg:)
 // that go2rtc rejects via its REST API and therefore requires go2rtc.yaml reload.
 func NeedsYAMLReload(cam config.Camera) bool {
-	mainSrc := BuildStreamSource(cam.MainStreamURL, cam.CodecMode, cam.AudioEnabled)
-	subSrc := BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
-	return isTrustedOnlySource(mainSrc) || isTrustedOnlySource(subSrc)
+	for _, src := range BuildCameraStreams(cam, 8554) {
+		if isTrustedOnlySource(src) {
+			return true
+		}
+	}
+	return false
 }
 
 func isTrustedOnlySource(src string) bool {

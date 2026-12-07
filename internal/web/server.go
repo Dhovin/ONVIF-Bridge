@@ -796,14 +796,35 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		var bytesRecv, bytesSend int64
 		mediaSet := make(map[string]struct{})
 		medias := make([]string, 0)
+		collectMedias := func(producers []go2rtc.StreamProducer) {
+			for _, p := range producers {
+				for _, m := range p.Medias {
+					if _, seen := mediaSet[m]; !seen {
+						mediaSet[m] = struct{}{}
+						medias = append(medias, m)
+					}
+				}
+			}
+		}
 		for _, p := range mainStat.Producers {
 			bytesRecv += p.BytesRecv
 			bytesSend += p.BytesSend
-			for _, m := range p.Medias {
-				if _, seen := mediaSet[m]; !seen {
-					mediaSet[m] = struct{}{}
-					medias = append(medias, m)
+		}
+		collectMedias(mainStat.Producers)
+
+		if rawStat, hasRaw := rawStreams[mainName+"_raw"]; hasRaw {
+			if bytesRecv == 0 {
+				for _, p := range rawStat.Producers {
+					bytesRecv += p.BytesRecv
 				}
+			}
+			if bytesSend == 0 {
+				for _, p := range rawStat.Producers {
+					bytesSend += p.BytesSend
+				}
+			}
+			if len(medias) == 0 {
+				collectMedias(rawStat.Producers)
 			}
 		}
 
@@ -813,6 +834,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"name":                 c.Name,
 			"provider":             c.Provider,
 			"model":                c.Model,
+			"codec_mode":           c.CodecMode,
 			"enabled":              c.Enabled,
 			"online":               c.Online,
 			"running":              rt.Running,
@@ -982,8 +1004,14 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 		out["go2rtc_streams_error"] = stErr.Error()
 	} else {
 		streamsOut := map[string]go2rtc.StreamStatus{}
+		if stMainRaw, ok := streamMap[cam.Slug+"_main_raw"]; ok {
+			streamsOut[cam.Slug+"_main_raw"] = sanitizeStreamStatus(stMainRaw)
+		}
 		if stMain, ok := streamMap[cam.Slug+"_main"]; ok {
 			streamsOut[cam.Slug+"_main"] = sanitizeStreamStatus(stMain)
+		}
+		if stSubRaw, ok := streamMap[cam.Slug+"_sub_raw"]; ok {
+			streamsOut[cam.Slug+"_sub_raw"] = sanitizeStreamStatus(stSubRaw)
 		}
 		if stSub, ok := streamMap[cam.Slug+"_sub"]; ok {
 			streamsOut[cam.Slug+"_sub"] = sanitizeStreamStatus(stSub)

@@ -111,3 +111,51 @@ func TestStoreSaveReloadAndIdentityStability(t *testing.T) {
 		t.Fatalf("persisted identity mismatch after reload")
 	}
 }
+
+func TestNestCameraDefaultsToTranscodeAndPreservesUserOverride(t *testing.T) {
+	dir := t.TempDir()
+	boot := testBootstrap(dir)
+	st, err := New(dir, boot)
+	if err != nil {
+		t.Fatalf("New store failed: %v", err)
+	}
+
+	discovered := []provider.DiscoveredCamera{
+		{
+			DeviceID:      "nest-dev-1",
+			Name:          "Office Camera",
+			Manufacturer:  "Google Nest",
+			Model:         "Nest Camera",
+			MainStreamURL: "nest:?device_id=nest-dev-1",
+			Online:        true,
+			Metadata:      map[string]string{"stream_backend": "go2rtc-nest"},
+		},
+	}
+
+	cams, err := st.UpsertDiscoveredCameras("acc-nest", "nest", discovered)
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredCameras failed: %v", err)
+	}
+	if len(cams) != 1 || cams[0].CodecMode != config.CodecTranscodeH264 {
+		t.Fatalf("expected new Nest camera to default to transcode_h264, got %+v", cams)
+	}
+	if cams[0].Metadata["nest_transcode_migrated"] != "true" {
+		t.Fatalf("expected nest_transcode_migrated metadata flag, got %+v", cams[0].Metadata)
+	}
+
+	// Simulate user explicitly switching back to passthrough; re-sync must preserve both user choice and migration flag.
+	if _, err := st.UpdateCamera(cams[0].ID, func(c *config.Camera) error {
+		c.CodecMode = config.CodecPassthrough
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateCamera failed: %v", err)
+	}
+
+	reSynced, err := st.UpsertDiscoveredCameras("acc-nest", "nest", discovered)
+	if err != nil {
+		t.Fatalf("re-sync UpsertDiscoveredCameras failed: %v", err)
+	}
+	if reSynced[0].CodecMode != config.CodecPassthrough || reSynced[0].Metadata["nest_transcode_migrated"] != "true" {
+		t.Fatalf("expected user CodecMode override and migration flag preserved across re-sync, got %+v", reSynced[0])
+	}
+}

@@ -197,6 +197,36 @@ func (c *Client) DeleteStream(ctx context.Context, name string) error {
 	return nil
 }
 
+// IsFFmpegNativeSource reports whether rawURL uses a scheme that ffmpeg can open directly with -i.
+func IsFFmpegNativeSource(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	for _, prefix := range []string{"rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildTranscodeStreamSource constructs a go2rtc ffmpeg: source that normalizes resolution,
+// H.264 video, and optional AAC audio for UniFi Protect compatibility.
+func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int) string {
+	var sb strings.Builder
+	sb.WriteString("ffmpeg:")
+	sb.WriteString(strings.TrimSpace(inputRef))
+	if targetHeight > 0 {
+		if targetHeight > 1080 {
+			targetHeight = 1080
+		}
+		fmt.Fprintf(&sb, "#width=-2#height=%d", targetHeight)
+	}
+	sb.WriteString("#video=h264")
+	if audioEnabled {
+		sb.WriteString("#audio=aac")
+	}
+	return sb.String()
+}
+
 // BuildStreamSource applies optional H.264/AAC transcoding wrapper for UniFi Protect compatibility.
 func BuildStreamSource(rawURL, codecMode string, audioEnabled bool) string {
 	src := strings.TrimSpace(rawURL)
@@ -204,12 +234,58 @@ func BuildStreamSource(rawURL, codecMode string, audioEnabled bool) string {
 		return ""
 	}
 	if codecMode == config.CodecTranscodeH264 && !strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
-		if audioEnabled {
-			return "ffmpeg:" + src + "#video=h264#audio=aac"
-		}
-		return "ffmpeg:" + src + "#video=h264"
+		return BuildTranscodeStreamSource(src, audioEnabled, 0)
 	}
 	return src
+}
+
+// BuildCameraStreams returns the go2rtc stream definitions for cam keyed by stream name.
+// For non-FFmpeg-native schemes (nest:, webrtc:, wyze:) in transcode_h264 mode, it emits a
+// two-stage pipeline: <slug>_main_raw -> ffmpeg:<slug>_main_raw#width=-2#height=...#video=h264...
+func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
+	out := make(map[string]string)
+	if !cam.Enabled {
+		return out
+	}
+	if rtspPort <= 0 {
+		rtspPort = 8554
+	}
+
+	addStream := func(streamKey, rawURL string, targetHeight int) {
+		src := strings.TrimSpace(rawURL)
+		if src == "" {
+			return
+		}
+		if cam.CodecMode == config.CodecTranscodeH264 && !strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
+			if IsFFmpegNativeSource(src) {
+				out[streamKey] = BuildTranscodeStreamSource(src, cam.AudioEnabled, targetHeight)
+				return
+			}
+			rawKey := streamKey + "_raw"
+			out[rawKey] = src
+			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight)
+			return
+		}
+		out[streamKey] = src
+	}
+
+	mainTargetH := cam.Height
+	if mainTargetH <= 0 || mainTargetH > 1080 {
+		mainTargetH = 1080
+	}
+	addStream(cam.Slug+"_main", cam.MainStreamURL, mainTargetH)
+
+	if strings.TrimSpace(cam.SubStreamURL) != "" {
+		subTargetH := cam.SubHeight
+		if subTargetH <= 0 || subTargetH > 720 {
+			subTargetH = 720
+		}
+		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH)
+	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
+		out[cam.Slug+"_sub"] = fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
+	}
+
+	return out
 }
 
 // SyncCamera pushes main and sub streams for a camera into go2rtc.
@@ -219,35 +295,36 @@ func (c *Client) SyncCamera(ctx context.Context, cam config.Camera, rtspPort int
 	if !cam.Enabled {
 		return c.RemoveCamera(ctx, cam.Slug)
 	}
-	mainSrc := BuildStreamSource(cam.MainStreamURL, cam.CodecMode, cam.AudioEnabled)
-	if err := c.PutStream(ctx, cam.Slug+"_main", mainSrc); err != nil {
-		return err
+	streams := BuildCameraStreams(cam, rtspPort)
+	orderedKeys := []string{
+		cam.Slug + "_main_raw",
+		cam.Slug + "_main",
+		cam.Slug + "_sub_raw",
+		cam.Slug + "_sub",
 	}
-	if cam.SubStreamURL != "" {
-		subSrc := BuildStreamSource(cam.SubStreamURL, cam.CodecMode, cam.AudioEnabled)
-		if err := c.PutStream(ctx, cam.Slug+"_sub", subSrc); err != nil {
+	for _, k := range orderedKeys {
+		src, ok := streams[k]
+		if !ok || src == "" {
+			continue
+		}
+		if err := c.PutStream(ctx, k, src); err != nil {
 			return err
 		}
-	} else if mainSrc != "" {
-		if rtspPort <= 0 {
-			rtspPort = 8554
-		}
-		aliasSrc := fmt.Sprintf("rtsp://127.0.0.1:%d/%s_main", rtspPort, cam.Slug)
-		if err := c.PutStream(ctx, cam.Slug+"_sub", aliasSrc); err != nil {
-			return err
-		}
-	} else {
+	}
+	if _, hasSub := streams[cam.Slug+"_sub"]; !hasSub {
 		_ = c.DeleteStream(ctx, cam.Slug+"_sub")
 	}
 	return nil
 }
 
-// RemoveCamera removes main and sub streams for a camera from go2rtc.
+// RemoveCamera removes main and sub streams (including any _raw stage) for a camera from go2rtc.
 func (c *Client) RemoveCamera(ctx context.Context, slug string) error {
-	if err := c.DeleteStream(ctx, slug+"_main"); err != nil {
-		return err
+	for _, suffix := range []string{"_main", "_main_raw", "_sub", "_sub_raw"} {
+		if err := c.DeleteStream(ctx, slug+suffix); err != nil {
+			return err
+		}
 	}
-	return c.DeleteStream(ctx, slug+"_sub")
+	return nil
 }
 
 // GetSnapshot returns a JPEG frame for streamName using a short-lived cache,

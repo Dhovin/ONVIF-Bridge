@@ -3,8 +3,11 @@ package go2rtc
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -97,5 +100,119 @@ func TestDeleteStreamSyncAliasConsumersAndSnapshotRetry(t *testing.T) {
 	}
 	if string(jpegBytes) != "JPEGDATA" || frameCalls.Load() != 2 {
 		t.Fatalf("expected retried JPEGDATA in 2 calls, got %q (%d calls)", string(jpegBytes), frameCalls.Load())
+	}
+}
+
+func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
+	// 1. Google Nest in transcode_h264 creates a two-stage pipeline (_main_raw + ffmpeg scale).
+	nestCam := config.Camera{
+		Slug:          "office_camera",
+		Enabled:       true,
+		CodecMode:     config.CodecTranscodeH264,
+		AudioEnabled:  true,
+		Height:        1080,
+		MainStreamURL: "nest:?client_id=cid&device_id=did",
+	}
+	nestStreams := BuildCameraStreams(nestCam, 8554)
+	if nestStreams["office_camera_main_raw"] != "nest:?client_id=cid&device_id=did" {
+		t.Fatalf("unexpected Nest _main_raw stream: %+v", nestStreams)
+	}
+	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#audio=aac" {
+		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
+	}
+	if nestStreams["office_camera_sub"] != "rtsp://127.0.0.1:8554/office_camera_main" {
+		t.Fatalf("expected _sub loopback alias, got %+v", nestStreams)
+	}
+	if !NeedsYAMLReload(nestCam) {
+		t.Fatalf("expected Nest transcoded camera to require YAML reload")
+	}
+
+	// 2. Doorbell (1440x1440) caps scaled height at 1080.
+	doorbellCam := config.Camera{
+		Slug:          "front_door_doorbell",
+		Enabled:       true,
+		CodecMode:     config.CodecTranscodeH264,
+		AudioEnabled:  false,
+		Height:        1440,
+		MainStreamURL: "nest:?device_id=db1",
+	}
+	dbStreams := BuildCameraStreams(doorbellCam, 8554)
+	if dbStreams["front_door_doorbell_main"] != "ffmpeg:front_door_doorbell_main_raw#width=-2#height=1080#video=h264" {
+		t.Fatalf("expected height capped at 1080 without audio, got %q", dbStreams["front_door_doorbell_main"])
+	}
+
+	// 3. Wyze KVS in transcode_h264 also uses two-stage pipeline.
+	wyzeCam := config.Camera{
+		Slug:          "back_yard_cam",
+		Enabled:       true,
+		CodecMode:     config.CodecTranscodeH264,
+		AudioEnabled:  true,
+		Height:        1440,
+		MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
+	}
+	wyzeStreams := BuildCameraStreams(wyzeCam, 8554)
+	if wyzeStreams["back_yard_cam_main_raw"] != wyzeCam.MainStreamURL ||
+		wyzeStreams["back_yard_cam_main"] != "ffmpeg:back_yard_cam_main_raw#width=-2#height=1080#video=h264#audio=aac" {
+		t.Fatalf("unexpected Wyze KVS transcode streams: %+v", wyzeStreams)
+	}
+
+	// 4. Native RTSP URL transcodes directly without _raw stage.
+	rtspCam := config.Camera{
+		Slug:          "patio",
+		Enabled:       true,
+		CodecMode:     config.CodecTranscodeH264,
+		AudioEnabled:  true,
+		Height:        720,
+		MainStreamURL: "rtsp://user:pass@192.168.1.50/stream1",
+	}
+	rtspStreams := BuildCameraStreams(rtspCam, 8554)
+	if _, hasRaw := rtspStreams["patio_main_raw"]; hasRaw {
+		t.Fatalf("expected direct RTSP transcode without _raw stream, got %+v", rtspStreams)
+	}
+	if rtspStreams["patio_main"] != "ffmpeg:rtsp://user:pass@192.168.1.50/stream1#width=-2#height=720#video=h264#audio=aac" {
+		t.Fatalf("unexpected direct RTSP transcode string: %q", rtspStreams["patio_main"])
+	}
+
+	// 5. RemoveCamera deletes _main, _main_raw, _sub, and _sub_raw.
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = append(deleted, r.URL.Query().Get("src"))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL)
+	if err := c.RemoveCamera(context.Background(), "office_camera"); err != nil {
+		t.Fatalf("RemoveCamera failed: %v", err)
+	}
+	wantDeleted := "office_camera_main,office_camera_main_raw,office_camera_sub,office_camera_sub_raw"
+	if strings.Join(deleted, ",") != wantDeleted {
+		t.Fatalf("expected deletes %s, got %s", wantDeleted, strings.Join(deleted, ","))
+	}
+
+	// 6. SyncConfig reports changed=true -> false -> true accurately.
+	dir := t.TempDir()
+	mgr := NewManager(config.BootstrapConfig{
+		DataDir:       dir,
+		Go2RTCAPIPort: 1984,
+	}, slog.Default())
+	st := config.State{
+		Settings: config.Settings{Go2RTCRTSPPort: 8554},
+		Cameras:  []config.Camera{nestCam},
+	}
+	cfgPath, changed1, err := mgr.SyncConfig(st)
+	if err != nil || !changed1 {
+		t.Fatalf("expected first SyncConfig changed=true, got changed=%v err=%v", changed1, err)
+	}
+	if raw, rerr := os.ReadFile(cfgPath); rerr != nil || !strings.Contains(string(raw), "office_camera_main_raw") {
+		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
+	}
+	if _, changed2, err := mgr.SyncConfig(st); err != nil || changed2 {
+		t.Fatalf("expected identical second SyncConfig changed=false, got changed=%v err=%v", changed2, err)
+	}
+	st.Cameras[0].AudioEnabled = false
+	if _, changed3, err := mgr.SyncConfig(st); err != nil || !changed3 {
+		t.Fatalf("expected modified third SyncConfig changed=true, got changed=%v err=%v", changed3, err)
 	}
 }
