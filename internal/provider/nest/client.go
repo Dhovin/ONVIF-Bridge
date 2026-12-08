@@ -377,6 +377,10 @@ func (c *Client) ListCameras(ctx context.Context, accessToken, projectID string)
 				}
 			}
 		}
+		// Google: "If supportedProtocols contains WEB_RTC, only WEB_RTC commands are
+		// supported." Legacy devices offer RTSP only while they are in the Nest app; after
+		// moving to the Google Home app (automatic when the Nest app retires on
+		// 2027-01-25) they are WebRTC-only and GenerateRtspStream returns 400.
 		preferred := ""
 		if hasWebRTC {
 			preferred = "WEB_RTC"

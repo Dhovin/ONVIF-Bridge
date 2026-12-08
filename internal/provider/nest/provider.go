@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 )
@@ -146,10 +147,11 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 			Height:       d.Height,
 			Online:       d.Online,
 			Metadata: map[string]string{
-				"device_type":    d.Type,
-				"protocol":       d.PreferredProtocol,
-				"room":           d.RoomName,
-				"stream_backend": "go2rtc-nest",
+				"device_type":         d.Type,
+				"protocol":            d.PreferredProtocol,
+				"supported_protocols": strings.Join(d.SupportedProtocols, ","),
+				"room":                d.RoomName,
+				"stream_backend":      "go2rtc-nest",
 			},
 		})
 	}

@@ -251,3 +251,44 @@ func TestDiscoverTokenRefreshOn401(t *testing.T) {
 		t.Fatalf("unexpected cameras after refresh: %+v", cams)
 	}
 }
+
+func TestPreferredProtocolFollowsGoogleRule(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"devices": []map[string]any{
+				{
+					"name": "enterprises/p/devices/both",
+					"type": "sdm.devices.types.DISPLAY",
+					"traits": map[string]any{
+						"sdm.devices.traits.Info":             map[string]any{"customName": "Both"},
+						"sdm.devices.traits.CameraLiveStream": map[string]any{"supportedProtocols": []string{"WEB_RTC", "RTSP"}},
+					},
+				},
+				{
+					"name": "enterprises/p/devices/webrtc",
+					"type": "sdm.devices.types.CAMERA",
+					"traits": map[string]any{
+						"sdm.devices.traits.Info":             map[string]any{"customName": "WebRTC only"},
+						"sdm.devices.traits.CameraLiveStream": map[string]any{"supportedProtocols": []string{"WEB_RTC"}},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.SDMBaseURL = srv.URL
+	devs, err := client.ListCameras(context.Background(), "token", "p")
+	if err != nil {
+		t.Fatalf("ListCameras: %v", err)
+	}
+	got := map[string]string{}
+	for _, d := range devs {
+		got[d.DeviceID] = d.PreferredProtocol
+	}
+	// Listing WEB_RTC means only WEB_RTC commands work, even if RTSP is listed too.
+	if got["both"] != "WEB_RTC" || got["webrtc"] != "WEB_RTC" {
+		t.Fatalf("unexpected preferred protocols: %+v", got)
+	}
+}

@@ -1,9 +1,11 @@
 package go2rtc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
@@ -27,6 +29,21 @@ type Client struct {
 	mu         sync.RWMutex
 	frameCache map[string]cachedFrame
 	lastErr    map[string]string
+	// coolUntil holds, per stream, when snapshot fetches may hit go2rtc again after the
+	// upstream answered "429 Too Many Requests" (e.g. Google SDM per-device limits).
+	coolUntil map[string]time.Time
+	now       func() time.Time
+}
+
+// RateLimitCooldown is how long snapshot fetches for a stream are paused after the
+// upstream reports HTTP 429. Each cold snapshot of an idle cloud stream (Google Nest)
+// opens a new upstream session, and retrying while rate-limited only extends the block.
+var RateLimitCooldown = 10 * time.Minute
+
+// IsRateLimitError reports whether a go2rtc/upstream error message is an HTTP 429.
+func IsRateLimitError(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "429") || strings.Contains(m, "too many requests") || strings.Contains(m, "resource_exhausted")
 }
 
 // StreamProducer describes one active upstream source/producer in go2rtc.
@@ -65,6 +82,8 @@ func NewClient(baseURL string) *Client {
 		},
 		frameCache: make(map[string]cachedFrame),
 		lastErr:    make(map[string]string),
+		coolUntil:  make(map[string]time.Time),
+		now:        time.Now,
 	}
 }
 
@@ -159,7 +178,12 @@ func (c *Client) PutStream(ctx context.Context, name, src string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(src) == "" {
 		return nil
 	}
-	u := fmt.Sprintf("%s/api/streams?name=%s&src=%s", c.baseURL, url.QueryEscape(name), url.QueryEscape(src))
+	q := url.Values{}
+	q.Set("name", name)
+	for _, part := range SplitSources(src) {
+		q.Add("src", part)
+	}
+	u := fmt.Sprintf("%s/api/streams?%s", c.baseURL, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, nil)
 	if err != nil {
 		return err
@@ -195,6 +219,31 @@ func (c *Client) DeleteStream(ctx context.Context, name string) error {
 		return fmt.Errorf("go2rtc delete stream %q failed (%d)", name, resp.StatusCode)
 	}
 	return nil
+}
+
+// SourceSeparator joins multiple go2rtc sources for one stream inside a single string.
+// go2rtc merges the tracks of all sources of a stream; consumers pick tracks by codec.
+const SourceSeparator = "\n"
+
+// SplitSources splits a possibly multi-source stream value into its individual sources.
+func SplitSources(src string) []string {
+	parts := strings.Split(src, SourceSeparator)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// MainStreamQuery returns the RTSP query an NVR should use for a camera's main stream,
+// or "" when go2rtc's default track selection is fine.
+func MainStreamQuery(cam config.Camera) string {
+	if cam.CodecMode == config.CodecPassthroughAAC && cam.AudioEnabled {
+		return "?video&audio=aac"
+	}
+	return ""
 }
 
 // IsFFmpegNativeSource reports whether rawURL uses a scheme that ffmpeg can open directly with -i.
@@ -269,6 +318,13 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight, bitrate)
 			return
 		}
+		if cam.CodecMode == config.CodecPassthroughAAC && cam.AudioEnabled &&
+			!strings.HasPrefix(src, "ffmpeg:") && !strings.HasPrefix(src, "exec:") {
+			// Video straight from the source; FFmpeg only builds an extra AAC audio track
+			// from this same stream (go2rtc excludes the FFmpeg source itself from its input).
+			out[streamKey] = src + SourceSeparator + "ffmpeg:" + streamKey + "#audio=aac/16000"
+			return
+		}
 		out[streamKey] = src
 	}
 
@@ -285,18 +341,53 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		}
 		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH, "512k")
 	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
+		// Always derive the low-res stream from the finished _main stream, never from
+		// _main_raw. Reading _main_raw would put a second decoder on the upstream
+		// connection; sources such as Google Nest WebRTC send keyframes rarely, so a
+		// decoder that joins mid-GOP outputs gray frames. _main always starts on a
+		// keyframe (transcoded) or is the upstream itself (passthrough), so only one
+		// consumer ever reads the upstream source.
 		subInputRef := cam.Slug + "_main"
-		if _, hasMainRaw := out[cam.Slug+"_main_raw"]; hasMainRaw {
-			subInputRef = cam.Slug + "_main_raw"
-		}
-		subTargetH := cam.SubHeight
-		if subTargetH <= 0 || subTargetH > 720 {
-			subTargetH = 360
-		}
+		_, subTargetH := DerivedSubDimensions(cam)
 		out[cam.Slug+"_sub"] = BuildTranscodeStreamSource(subInputRef, cam.AudioEnabled, subTargetH, "512k")
 	}
 
 	return out
+}
+
+// DimensionsFromJPEG returns the pixel size of a JPEG snapshot without decoding it fully.
+func DimensionsFromJPEG(b []byte) (int, int, error) {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
+	if err != nil {
+		return 0, 0, fmt.Errorf("read snapshot size: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, fmt.Errorf("read snapshot size: invalid %dx%d", cfg.Width, cfg.Height)
+	}
+	return cfg.Width, cfg.Height, nil
+}
+
+// DerivedSubDimensions returns the size of the low-res _sub stream that BuildCameraStreams
+// derives from _main when no SubStreamURL is set. The height comes from SubHeight
+// (default 360, max 720); the width keeps the main stream's aspect ratio, matching
+// FFmpeg's scale=-2:<height>. Without known main dimensions it falls back to 16:9.
+func DerivedSubDimensions(cam config.Camera) (int, int) {
+	h := cam.SubHeight
+	if h <= 0 || h > 720 {
+		h = 360
+	}
+	if cam.Width <= 0 || cam.Height <= 0 {
+		return evenRound(float64(h) * 16 / 9), h
+	}
+	return evenRound(float64(h) * float64(cam.Width) / float64(cam.Height)), h
+}
+
+func evenRound(v float64) int {
+	n := int(v/2+0.5) * 2
+	if n < 2 {
+		n = 2
+	}
+	return n
 }
 
 // SyncCamera pushes main and sub streams for a camera into go2rtc.
@@ -349,6 +440,16 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 		return cached.data, nil
 	}
 
+	c.mu.RLock()
+	until := c.coolUntil[streamName]
+	c.mu.RUnlock()
+	if c.now().Before(until) {
+		if ok && len(cached.data) > 0 {
+			return cached.data, nil
+		}
+		return nil, fmt.Errorf("upstream rate-limited (HTTP 429); snapshots paused until %s", until.Format(time.RFC3339))
+	}
+
 	data, status, err := c.fetchFrameOnce(ctx, streamName)
 	if err == nil && status == http.StatusOK && len(data) == 0 && ctx.Err() == nil {
 		select {
@@ -361,6 +462,11 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 
 	if err != nil {
 		c.setLastSnapshotErr(streamName, err.Error())
+		if IsRateLimitError(err.Error()) {
+			c.mu.Lock()
+			c.coolUntil[streamName] = c.now().Add(RateLimitCooldown)
+			c.mu.Unlock()
+		}
 		if ok && len(cached.data) > 0 {
 			return cached.data, nil
 		}

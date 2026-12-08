@@ -630,6 +630,7 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := patch["sub_stream_url"].(string); ok {
 			c.SubStreamURL = strings.TrimSpace(v)
+			setUserMeta(c, config.MetaUserSubStreamURL, c.SubStreamURL != "")
 		}
 		if v, ok := patch["assigned_ip"].(string); ok {
 			c.AssignedIP = strings.TrimSpace(v)
@@ -643,14 +644,21 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		if v, ok := patch["onvif_port"].(float64); ok && int(v) > 0 {
 			c.ONVIFPort = int(v)
 		}
+		dimsSet := false
 		if v, ok := patch["width"].(float64); ok && int(v) > 0 {
 			c.Width = int(v)
+			dimsSet = true
 		}
 		if v, ok := patch["height"].(float64); ok && int(v) > 0 {
 			c.Height = int(v)
+			dimsSet = true
 		}
 		if v, ok := patch["fps"].(float64); ok && int(v) > 0 {
 			c.FPS = int(v)
+			dimsSet = true
+		}
+		if dimsSet {
+			setUserMeta(c, config.MetaUserDimensions, true)
 		}
 		return nil
 	})
@@ -957,6 +965,7 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 		"provider":             cam.Provider,
 		"model":                cam.Model,
 		"stream_backend":       cam.Metadata["stream_backend"],
+		"supported_protocols":  cam.Metadata["supported_protocols"],
 		"main_stream_redacted": logging.RedactURL(cam.MainStreamURL),
 	}
 
@@ -1024,6 +1033,7 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 	} else {
 		out["snapshot_ok"] = true
 		out["snapshot_bytes"] = len(img)
+		s.learnDimensions(r.Context(), cam, img, out)
 	}
 
 	stCtx, stCancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -1080,4 +1090,43 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// setUserMeta marks (or clears) a camera setting as user-edited so account Sync keeps it.
+func setUserMeta(c *config.Camera, key string, on bool) {
+	if on {
+		if c.Metadata == nil {
+			c.Metadata = make(map[string]string)
+		}
+		c.Metadata[key] = "1"
+		return
+	}
+	delete(c.Metadata, key)
+}
+
+// learnDimensions reads the real size of the _main stream from a snapshot and, unless
+// the user set the dimensions by hand, updates the camera so ONVIF profiles report what
+// the NVR will actually receive (e.g. a Nest Hub Max sends 1152x864, not the 1920x1080
+// that the SDM API advertises).
+func (s *Server) learnDimensions(ctx context.Context, cam config.Camera, jpegBytes []byte, out map[string]any) {
+	w, h, err := go2rtc.DimensionsFromJPEG(jpegBytes)
+	if err != nil {
+		out["detected_dimensions_error"] = err.Error()
+		return
+	}
+	out["detected_width"] = w
+	out["detected_height"] = h
+	if (w == cam.Width && h == cam.Height) || cam.Metadata[config.MetaUserDimensions] != "" {
+		return
+	}
+	if _, err := s.store.UpdateCamera(cam.ID, func(c *config.Camera) error {
+		c.Width, c.Height = w, h
+		return nil
+	}); err != nil {
+		out["dimensions_update_error"] = err.Error()
+		return
+	}
+	out["dimensions_updated"] = true
+	s.logger.Info("updated camera dimensions from stream", "camera", cam.Name, "width", w, "height", h)
+	_ = s.onvifMgr.Reconcile(ctx)
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
+	"github.com/onvif-bridge/onvif-bridge/internal/go2rtc"
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
 )
 
@@ -249,6 +250,9 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 			streamSuffix = "_sub"
 		}
 		rtspURI := fmt.Sprintf("rtsp://%s:%d/%s%s", s.Endpoint.RTSPHost, s.Endpoint.RTSPPort, cam.Slug, streamSuffix)
+		if streamSuffix == "_main" {
+			rtspURI += go2rtc.MainStreamQuery(cam)
+		}
 		return BuildGetStreamUriResponse(rtspURI), http.StatusOK, true
 	case "GetSnapshotUri":
 		token := params["ProfileToken"]

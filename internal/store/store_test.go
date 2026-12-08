@@ -159,3 +159,76 @@ func TestNestCameraDefaultsToTranscodeAndPreservesUserOverride(t *testing.T) {
 		t.Fatalf("expected user CodecMode override and migration flag preserved across re-sync, got %+v", reSynced[0])
 	}
 }
+
+func TestResyncPreservesUserStreamEdits(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir, testBootstrap(dir))
+	if err != nil {
+		t.Fatalf("New store failed: %v", err)
+	}
+	discovered := []provider.DiscoveredCamera{{
+		DeviceID:      "hub-1",
+		Name:          "Great Room",
+		Model:         "Nest Hub Max",
+		MainStreamURL: "nest:?client_id=c&device_id=hub-1&protocols=WEB_RTC&refresh_token=old",
+		Width:         1920,
+		Height:        1080,
+		Online:        true,
+	}}
+	cams, err := st.UpsertDiscoveredCameras("acc", "nest", discovered)
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	// User switches protocol, sets a sub stream, and corrects the dimensions.
+	if _, err := st.UpdateCamera(cams[0].ID, func(c *config.Camera) error {
+		c.MainStreamURL = strings.Replace(c.MainStreamURL, "WEB_RTC", "RTSP", 1)
+		c.SubStreamURL = "ffmpeg:great_room_main#height=360"
+		c.Width, c.Height, c.FPS = 1152, 864, 10
+		if c.Metadata == nil {
+			c.Metadata = map[string]string{}
+		}
+		c.Metadata[config.MetaUserSubStreamURL] = "1"
+		c.Metadata[config.MetaUserDimensions] = "1"
+		return nil
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	// Re-sync with a refreshed token: token updates, user choices survive.
+	discovered[0].MainStreamURL = "nest:?client_id=c&device_id=hub-1&protocols=WEB_RTC&refresh_token=new"
+	re, err := st.UpsertDiscoveredCameras("acc", "nest", discovered)
+	if err != nil {
+		t.Fatalf("re-sync: %v", err)
+	}
+	c := re[0]
+	if !strings.Contains(c.MainStreamURL, "protocols=RTSP") || strings.Contains(c.MainStreamURL, "WEB_RTC") {
+		t.Fatalf("user protocol not preserved: %q", c.MainStreamURL)
+	}
+	if !strings.Contains(c.MainStreamURL, "refresh_token=new") {
+		t.Fatalf("refreshed credentials not applied: %q", c.MainStreamURL)
+	}
+	if c.SubStreamURL != "ffmpeg:great_room_main#height=360" {
+		t.Fatalf("user sub stream not preserved: %q", c.SubStreamURL)
+	}
+	if c.Width != 1152 || c.Height != 864 || c.FPS != 10 {
+		t.Fatalf("user dimensions not preserved: %dx%d@%d", c.Width, c.Height, c.FPS)
+	}
+	if c.Metadata[config.MetaUserSubStreamURL] != "1" || c.Metadata[config.MetaUserDimensions] != "1" {
+		t.Fatalf("user flags lost: %+v", c.Metadata)
+	}
+}
+
+func TestPreserveStreamProtocols(t *testing.T) {
+	cases := []struct{ existing, discovered, want string }{
+		{"", "nest:?a=1&protocols=WEB_RTC", "nest:?a=1&protocols=WEB_RTC"},
+		{"nest:?a=1", "nest:?a=2&protocols=WEB_RTC", "nest:?a=2&protocols=WEB_RTC"},
+		{"nest:?a=1&protocols=RTSP", "nest:?a=2&protocols=WEB_RTC", "nest:?a=2&protocols=RTSP"},
+		{"rtsp://x?protocols=RTSP", "nest:?protocols=WEB_RTC", "nest:?protocols=WEB_RTC"},
+	}
+	for _, tc := range cases {
+		if got := PreserveStreamProtocols(tc.existing, tc.discovered); got != tc.want {
+			t.Errorf("PreserveStreamProtocols(%q, %q) = %q, want %q", tc.existing, tc.discovered, got, tc.want)
+		}
+	}
+}

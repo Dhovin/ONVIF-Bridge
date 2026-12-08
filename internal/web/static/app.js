@@ -635,6 +635,8 @@ $("btnAddTestCam").addEventListener("click", async () => {
 });
 
 // Edit camera
+let editCamOriginalDims = { width: 0, height: 0, fps: 0 };
+
 function openEditModal(id) {
   const rt = camerasCache.find((x) => x.camera.id === id);
   if (!rt) return;
@@ -647,24 +649,35 @@ function openEditModal(id) {
   $("editCamAudio").checked = !!c.audio_enabled;
   $("editCamMainUrl").value = c.main_stream_url;
   $("editCamSubUrl").value = c.sub_stream_url || "";
+  $("editCamWidth").value = c.width || "";
+  $("editCamHeight").value = c.height || "";
+  $("editCamFPS").value = c.fps || "";
+  editCamOriginalDims = { width: c.width || 0, height: c.height || 0, fps: c.fps || 0 };
   $("modalEditCam").classList.remove("hidden");
 }
 
 $("editCamForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const id = $("editCamId").value;
+  const body = {
+    name: $("editCamName").value.trim(),
+    onvif_port: parseInt($("editCamPort").value, 10),
+    assigned_ip: $("editCamIP").value.trim(),
+    codec_mode: $("editCamCodec").value,
+    audio_enabled: $("editCamAudio").checked,
+    main_stream_url: $("editCamMainUrl").value.trim(),
+    sub_stream_url: $("editCamSubUrl").value.trim(),
+  };
+  // Only send dimensions the user actually changed, so untouched cameras keep
+  // following discovery/probe values instead of being pinned as user-set.
+  for (const [key, el] of [["width", "editCamWidth"], ["height", "editCamHeight"], ["fps", "editCamFPS"]]) {
+    const v = parseInt($(el).value, 10);
+    if (v > 0 && v !== editCamOriginalDims[key]) body[key] = v;
+  }
   try {
     await api(`/api/cameras/${id}`, {
       method: "PUT",
-      body: JSON.stringify({
-        name: $("editCamName").value.trim(),
-        onvif_port: parseInt($("editCamPort").value, 10),
-        assigned_ip: $("editCamIP").value.trim(),
-        codec_mode: $("editCamCodec").value,
-        audio_enabled: $("editCamAudio").checked,
-        main_stream_url: $("editCamMainUrl").value.trim(),
-        sub_stream_url: $("editCamSubUrl").value.trim(),
-      }),
+      body: JSON.stringify(body),
     });
     $("modalEditCam").classList.add("hidden");
     toast("Camera updated");

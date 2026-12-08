@@ -1,8 +1,11 @@
 package go2rtc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
 )
@@ -122,8 +126,8 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
-		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
+		t.Fatalf("expected derived low-res _sub from _main, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
 		t.Fatalf("expected Nest transcoded camera to require YAML reload")
@@ -314,5 +318,127 @@ func TestHardwareAccelSelection(t *testing.T) {
 	b4, _ := os.ReadFile(cfg4)
 	if !strings.Contains(string(b4), "h264_nvenc") {
 		t.Fatalf("expected forced nvenc to emit h264_nvenc, got:\n%s", string(b4))
+	}
+}
+
+func TestPassthroughAACMode(t *testing.T) {
+	cam := config.Camera{
+		Slug:          "great_room",
+		Enabled:       true,
+		CodecMode:     config.CodecPassthroughAAC,
+		AudioEnabled:  true,
+		MainStreamURL: "nest:?device_id=d1&protocols=RTSP",
+	}
+	streams := BuildCameraStreams(cam, 8554)
+	want := "nest:?device_id=d1&protocols=RTSP" + SourceSeparator + "ffmpeg:great_room_main#audio=aac/16000"
+	if streams["great_room_main"] != want {
+		t.Fatalf("unexpected _main: %q", streams["great_room_main"])
+	}
+	if _, ok := streams["great_room_main_raw"]; ok {
+		t.Fatalf("passthrough_aac must not create a _raw stage: %+v", streams)
+	}
+	if parts := SplitSources(streams["great_room_main"]); len(parts) != 2 || parts[0] != cam.MainStreamURL {
+		t.Fatalf("unexpected split: %+v", parts)
+	}
+	if !NeedsYAMLReload(cam) {
+		t.Fatalf("expected YAML reload for ffmpeg audio track")
+	}
+	if q := MainStreamQuery(cam); q != "?video&audio=aac" {
+		t.Fatalf("unexpected query %q", q)
+	}
+
+	// Audio disabled: behaves exactly like passthrough.
+	cam.AudioEnabled = false
+	streams = BuildCameraStreams(cam, 8554)
+	if streams["great_room_main"] != cam.MainStreamURL || MainStreamQuery(cam) != "" {
+		t.Fatalf("audio-off passthrough_aac should be plain passthrough: %+v", streams)
+	}
+
+	// Plain passthrough unchanged.
+	cam.CodecMode = config.CodecPassthrough
+	cam.AudioEnabled = true
+	if BuildCameraStreams(cam, 8554)["great_room_main"] != cam.MainStreamURL || MainStreamQuery(cam) != "" {
+		t.Fatalf("passthrough behaviour changed")
+	}
+}
+
+func TestDerivedSubDimensionsAndJPEGSize(t *testing.T) {
+	// 4:3 Nest Hub Max: scale=-2:360 gives 480x360, not the old fixed 640x360.
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1152, Height: 864}); w != 480 || h != 360 {
+		t.Fatalf("4:3 sub = %dx%d, want 480x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1920, Height: 1080}); w != 640 || h != 360 {
+		t.Fatalf("16:9 sub = %dx%d, want 640x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{}); w != 640 || h != 360 {
+		t.Fatalf("unknown sub = %dx%d, want 640x360", w, h)
+	}
+	if w, h := DerivedSubDimensions(config.Camera{Width: 1152, Height: 864, SubHeight: 480}); w != 640 || h != 480 {
+		t.Fatalf("custom sub height = %dx%d, want 640x480", w, h)
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 1152, 864)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if w, h, err := DimensionsFromJPEG(buf.Bytes()); err != nil || w != 1152 || h != 864 {
+		t.Fatalf("DimensionsFromJPEG = %d,%d,%v", w, h, err)
+	}
+	if _, _, err := DimensionsFromJPEG([]byte("not a jpeg")); err == nil {
+		t.Fatalf("expected error for non-JPEG input")
+	}
+}
+
+func TestSnapshotRateLimitCooldown(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "streams: nest: wrong status: 429 Too Many Requests", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+
+	if _, err := c.GetSnapshot(context.Background(), "hub_main"); err == nil {
+		t.Fatal("expected error from rate-limited upstream")
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", got)
+	}
+
+	// During the cooldown no request reaches go2rtc (so no new Nest session is opened).
+	now = now.Add(RateLimitCooldown / 2)
+	_, err := c.GetSnapshot(context.Background(), "hub_main")
+	if err == nil || !strings.Contains(err.Error(), "rate-limited") {
+		t.Fatalf("expected cooldown error, got %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("cooldown should suppress upstream requests, got %d hits", got)
+	}
+
+	// Other streams are unaffected.
+	_, _ = c.GetSnapshot(context.Background(), "other_main")
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("other stream should still be fetched, got %d hits", got)
+	}
+
+	// After the cooldown, fetching resumes.
+	now = now.Add(RateLimitCooldown)
+	_, _ = c.GetSnapshot(context.Background(), "hub_main")
+	if got := atomic.LoadInt32(&hits); got != 3 {
+		t.Fatalf("expected fetch to resume after cooldown, got %d hits", got)
+	}
+}
+
+func TestIsRateLimitError(t *testing.T) {
+	for _, s := range []string{"wrong status: 429 Too Many Requests", "RESOURCE_EXHAUSTED: Rate limited"} {
+		if !IsRateLimitError(s) {
+			t.Errorf("expected rate limit for %q", s)
+		}
+	}
+	if IsRateLimitError("wrong status: 400 Bad Request") {
+		t.Error("400 is not a rate limit")
 	}
 }
