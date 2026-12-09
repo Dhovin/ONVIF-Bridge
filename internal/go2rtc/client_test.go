@@ -69,6 +69,7 @@ func TestDeleteStreamSyncAliasConsumersAndSnapshotRetry(t *testing.T) {
 	// 2. SyncCamera with empty SubStreamURL derives low-res _sub stream from _main.
 	cam := config.Camera{
 		Slug:          "back_yard_cam",
+		Provider:      "wyze",
 		Enabled:       true,
 		MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
 		SubStreamURL:  "",
@@ -81,7 +82,7 @@ func TestDeleteStreamSyncAliasConsumersAndSnapshotRetry(t *testing.T) {
 	if putStreams["back_yard_cam_main"] != cam.MainStreamURL {
 		t.Fatalf("unexpected _main src: %q", putStreams["back_yard_cam_main"])
 	}
-	wantDerivedSub := "ffmpeg:back_yard_cam_main#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000"
+	wantDerivedSub := "ffmpeg:back_yard_cam_main#width=-2#height=360#video=h264#bitrate=512k#audio=copy"
 	if putStreams["back_yard_cam_sub"] != wantDerivedSub {
 		t.Fatalf("expected derived _sub %q, got %q", wantDerivedSub, putStreams["back_yard_cam_sub"])
 	}
@@ -216,7 +217,10 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if strings.Contains(yamlStr, "-tune:v zerolatency") {
 		t.Fatalf("expected go2rtc.yaml NOT to contain -tune:v zerolatency, got:\n%s", yamlStr)
 	}
-	for _, want := range []string{"-use_wallclock_as_timestamps 1", "+discardcorrupt+nobuffer", "-fps_mode passthrough", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
+	if strings.Contains(yamlStr, "-use_wallclock_as_timestamps") {
+		t.Fatalf("expected go2rtc.yaml NOT to contain -use_wallclock_as_timestamps, got:\n%s", yamlStr)
+	}
+	for _, want := range []string{"+discardcorrupt+nobuffer", "-timeout 15000000", "aresample=async=1:first_pts=0", "-fps_mode vfr", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
 		if !strings.Contains(yamlStr, want) {
 			t.Fatalf("expected go2rtc.yaml ffmpeg/log config to contain %q, got:\n%s", want, yamlStr)
 		}
@@ -265,7 +269,7 @@ func TestHardwareAccelSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	b1, _ := os.ReadFile(cfg1)
-	for _, want := range []string{"h264_nvenc", "-tune:v ll", "-fps_mode passthrough", "-bf 0"} {
+	for _, want := range []string{"h264_nvenc", "-tune:v ll", "-fps_mode vfr", "-bf 0", "aresample=async=1:first_pts=0"} {
 		if !strings.Contains(string(b1), want) {
 			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
 		}

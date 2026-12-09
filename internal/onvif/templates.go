@@ -257,13 +257,46 @@ func HasSubProfile(cam config.Camera) bool {
 }
 
 func profileAudioConfig(cam config.Camera, isSub bool) (encoding string, bitrate int, sampleRate int) {
-	if !isSub && cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
-		return "G711", 64, 8000
-	}
-	if isSub && strings.TrimSpace(cam.SubStreamURL) != "" && cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
+	if cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
 		return "G711", 64, 8000
 	}
 	return "AAC", 64, 16000
+}
+
+func profileAudioEncoderMeta(cam config.Camera, isSub bool) (token, name string, useCount int, encoding string, bitrate, sampleRate int) {
+	mainEnc, mainBitrate, mainRate := profileAudioConfig(cam, false)
+	if !HasSubProfile(cam) {
+		return "audio_enc_1", "AudioEncoderConfig", 1, mainEnc, mainBitrate, mainRate
+	}
+	subEnc, subBitrate, subRate := profileAudioConfig(cam, true)
+	if mainEnc == subEnc && mainBitrate == subBitrate && mainRate == subRate {
+		return "audio_enc_1", "AudioEncoderConfig", 2, mainEnc, mainBitrate, mainRate
+	}
+	if isSub {
+		return "audio_enc_2", "SubAudioEncoderConfig", 1, subEnc, subBitrate, subRate
+	}
+	return "audio_enc_1", "AudioEncoderConfig", 1, mainEnc, mainBitrate, mainRate
+}
+
+func audioEncoderConfigBody(tag, token, name string, useCount int, enc string, bitrate, sampleRate int) string {
+	return fmt.Sprintf(`
+      <%s token="%s">
+        <tt:Name>%s</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:Encoding>%s</tt:Encoding>
+        <tt:Bitrate>%d</tt:Bitrate>
+        <tt:SampleRate>%d</tt:SampleRate>
+        <tt:Multicast>
+          <tt:Address>
+            <tt:Type>IPv4</tt:Type>
+            <tt:IPv4Address>0.0.0.0</tt:IPv4Address>
+          </tt:Address>
+          <tt:Port>0</tt:Port>
+          <tt:TTL>0</tt:TTL>
+          <tt:AutoStart>false</tt:AutoStart>
+        </tt:Multicast>
+        <tt:SessionTimeout>PT60S</tt:SessionTimeout>
+      </%s>`, esc(tag), esc(token), esc(name), useCount, esc(enc), bitrate, sampleRate, esc(tag))
 }
 
 func profileGovLength(cam config.Camera, isSub bool, fps int) int {
@@ -319,26 +352,22 @@ func profileVideoBitrate(cam config.Camera, isSub bool) int {
 }
 
 func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub bool) string {
-	audioBlock := ""
+	srcUseCount := 1
+	if HasSubProfile(cam) {
+		srcUseCount = 2
+	}
+
+	audioSourceBlock := ""
+	audioEncoderBlock := ""
 	if cam.AudioEnabled {
-		audioEncToken := "audio_enc_1"
-		if isSub {
-			audioEncToken = "audio_enc_2"
-		}
-		audEnc, audBitrate, audSampleRate := profileAudioConfig(cam, isSub)
-		audioBlock = fmt.Sprintf(`
+		audioSourceBlock = fmt.Sprintf(`
         <tt:AudioSourceConfiguration token="audio_src_1">
           <tt:Name>AudioSourceConfig</tt:Name>
-          <tt:UseCount>2</tt:UseCount>
+          <tt:UseCount>%d</tt:UseCount>
           <tt:SourceToken>audio_1</tt:SourceToken>
-        </tt:AudioSourceConfiguration>
-        <tt:AudioEncoderConfiguration token="%s">
-          <tt:Name>AudioEncoderConfig</tt:Name>
-          <tt:UseCount>2</tt:UseCount>
-          <tt:Encoding>%s</tt:Encoding>
-          <tt:Bitrate>%d</tt:Bitrate>
-          <tt:SampleRate>%d</tt:SampleRate>
-        </tt:AudioEncoderConfiguration>`, audioEncToken, esc(audEnc), audBitrate, audSampleRate)
+        </tt:AudioSourceConfiguration>`, srcUseCount)
+		encTok, encName, encUseCount, audEnc, audBitrate, audSampleRate := profileAudioEncoderMeta(cam, isSub)
+		audioEncoderBlock = audioEncoderConfigBody("tt:AudioEncoderConfiguration", encTok, encName, encUseCount, audEnc, audBitrate, audSampleRate)
 	}
 
 	fps := cam.FPS
@@ -352,10 +381,10 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub 
         <tt:Name>%s</tt:Name>
         <tt:VideoSourceConfiguration token="video_src_1">
           <tt:Name>VideoSourceConfig</tt:Name>
-          <tt:UseCount>2</tt:UseCount>
+          <tt:UseCount>%d</tt:UseCount>
           <tt:SourceToken>video_1</tt:SourceToken>
           <tt:Bounds x="0" y="0" width="%d" height="%d"/>
-        </tt:VideoSourceConfiguration>
+        </tt:VideoSourceConfiguration>%s
         <tt:VideoEncoderConfiguration token="video_enc_%s">
           <tt:Name>%s</tt:Name>
           <tt:UseCount>1</tt:UseCount>
@@ -377,8 +406,8 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub 
           <tt:SessionTimeout>PT60S</tt:SessionTimeout>
         </tt:VideoEncoderConfiguration>%s
       </trt:Profiles>`,
-		esc(token), esc(name), cam.Width, cam.Height, esc(token), esc(name+"_H264"),
-		w, h, fps, bitrate, govLen, audioBlock,
+		esc(token), esc(name), srcUseCount, cam.Width, cam.Height, audioSourceBlock, esc(token), esc(name+"_H264"),
+		w, h, fps, bitrate, govLen, audioEncoderBlock,
 	)
 }
 
@@ -521,36 +550,108 @@ func BuildGetAudioSourcesResponse(cam config.Camera) string {
     </trt:GetAudioSourcesResponse>`)
 }
 
+func BuildGetAudioSourceConfigurationsResponse(cam config.Camera) string {
+	if !cam.AudioEnabled {
+		return soapEnvelope(`<trt:GetAudioSourceConfigurationsResponse/>`)
+	}
+	useCount := 1
+	if HasSubProfile(cam) {
+		useCount = 2
+	}
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetAudioSourceConfigurationsResponse>
+      <trt:Configurations token="audio_src_1">
+        <tt:Name>AudioSourceConfig</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:SourceToken>audio_1</tt:SourceToken>
+      </trt:Configurations>
+    </trt:GetAudioSourceConfigurationsResponse>`, useCount))
+}
+
+func BuildGetAudioSourceConfigurationResponse(cam config.Camera, token string) (string, bool) {
+	if !cam.AudioEnabled || (token != "" && token != "audio_src_1") {
+		return "", false
+	}
+	useCount := 1
+	if HasSubProfile(cam) {
+		useCount = 2
+	}
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetAudioSourceConfigurationResponse>
+      <trt:Configuration token="audio_src_1">
+        <tt:Name>AudioSourceConfig</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:SourceToken>audio_1</tt:SourceToken>
+      </trt:Configuration>
+    </trt:GetAudioSourceConfigurationResponse>`, useCount)), true
+}
+
 func BuildGetAudioEncoderConfigurationsResponse(cam config.Camera) string {
 	if !cam.AudioEnabled {
 		return soapEnvelope(`<trt:GetAudioEncoderConfigurationsResponse/>`)
 	}
-	mainEnc, mainBitrate, mainRate := profileAudioConfig(cam, false)
+	mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate := profileAudioEncoderMeta(cam, false)
 	var sb strings.Builder
 	sb.WriteString("<trt:GetAudioEncoderConfigurationsResponse>")
-	sb.WriteString(fmt.Sprintf(`
-      <trt:Configurations token="audio_enc_1">
-        <tt:Name>AudioEncoderConfig</tt:Name>
-        <tt:UseCount>2</tt:UseCount>
-        <tt:Encoding>%s</tt:Encoding>
-        <tt:Bitrate>%d</tt:Bitrate>
-        <tt:SampleRate>%d</tt:SampleRate>
-      </trt:Configurations>`, esc(mainEnc), mainBitrate, mainRate))
+	sb.WriteString(audioEncoderConfigBody("trt:Configurations", mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate))
 	if HasSubProfile(cam) {
-		subEnc, subBitrate, subRate := profileAudioConfig(cam, true)
-		if subEnc != mainEnc || subRate != mainRate {
-			sb.WriteString(fmt.Sprintf(`
-      <trt:Configurations token="audio_enc_2">
-        <tt:Name>SubAudioEncoderConfig</tt:Name>
-        <tt:UseCount>1</tt:UseCount>
-        <tt:Encoding>%s</tt:Encoding>
-        <tt:Bitrate>%d</tt:Bitrate>
-        <tt:SampleRate>%d</tt:SampleRate>
-      </trt:Configurations>`, esc(subEnc), subBitrate, subRate))
+		subTok, subName, subUse, subEnc, subBitrate, subRate := profileAudioEncoderMeta(cam, true)
+		if subTok != mainTok {
+			sb.WriteString(audioEncoderConfigBody("trt:Configurations", subTok, subName, subUse, subEnc, subBitrate, subRate))
 		}
 	}
 	sb.WriteString("</trt:GetAudioEncoderConfigurationsResponse>")
 	return soapEnvelope(sb.String())
+}
+
+func BuildGetAudioEncoderConfigurationResponse(cam config.Camera, token string) (string, bool) {
+	if !cam.AudioEnabled {
+		return "", false
+	}
+	mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate := profileAudioEncoderMeta(cam, false)
+	if token == "" || token == mainTok {
+		return soapEnvelope("<trt:GetAudioEncoderConfigurationResponse>" +
+			audioEncoderConfigBody("trt:Configuration", mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate) +
+			"</trt:GetAudioEncoderConfigurationResponse>"), true
+	}
+	if HasSubProfile(cam) {
+		subTok, subName, subUse, subEnc, subBitrate, subRate := profileAudioEncoderMeta(cam, true)
+		if token == subTok {
+			return soapEnvelope("<trt:GetAudioEncoderConfigurationResponse>" +
+				audioEncoderConfigBody("trt:Configuration", subTok, subName, subUse, subEnc, subBitrate, subRate) +
+				"</trt:GetAudioEncoderConfigurationResponse>"), true
+		}
+	}
+	return "", false
+}
+
+func BuildGetAudioEncoderConfigurationOptionsResponse(cam config.Camera) string {
+	if !cam.AudioEnabled {
+		return soapEnvelope(`<trt:GetAudioEncoderConfigurationOptionsResponse><trt:Options/></trt:GetAudioEncoderConfigurationOptionsResponse>`)
+	}
+	return soapEnvelope(`
+    <trt:GetAudioEncoderConfigurationOptionsResponse>
+      <trt:Options>
+        <tt:Options>
+          <tt:Encoding>G711</tt:Encoding>
+          <tt:BitrateList>
+            <tt:Items>64</tt:Items>
+          </tt:BitrateList>
+          <tt:SampleRateList>
+            <tt:Items>8000</tt:Items>
+          </tt:SampleRateList>
+        </tt:Options>
+        <tt:Options>
+          <tt:Encoding>AAC</tt:Encoding>
+          <tt:BitrateList>
+            <tt:Items>64</tt:Items>
+          </tt:BitrateList>
+          <tt:SampleRateList>
+            <tt:Items>16000</tt:Items>
+          </tt:SampleRateList>
+        </tt:Options>
+      </trt:Options>
+    </trt:GetAudioEncoderConfigurationOptionsResponse>`)
 }
 
 func BuildGetStreamUriResponse(rtspURI string) string {

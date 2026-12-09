@@ -521,6 +521,17 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 	if !strings.Contains(profsStr, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(profsStr, "<tt:SampleRate>16000</tt:SampleRate>") {
 		t.Fatalf("expected AAC 16000 audio metadata for transcoded Nest camera, got:\n%s", profsStr)
 	}
+	if strings.Contains(profsStr, `token="audio_enc_2"`) || strings.Count(profsStr, `token="audio_enc_1"`) != 2 {
+		t.Fatalf("expected both Nest profiles to share audio_enc_1, got:\n%s", profsStr)
+	}
+	if !strings.Contains(profsStr, "<tt:Multicast>") || strings.Count(profsStr, "<tt:SessionTimeout>PT60S</tt:SessionTimeout>") != 4 {
+		t.Fatalf("expected Multicast and SessionTimeout inside both VideoEncoderConfiguration and AudioEncoderConfiguration, got:\n%s", profsStr)
+	}
+	audioSrcIdx := strings.Index(profsStr, "<tt:AudioSourceConfiguration")
+	videoEncIdx := strings.Index(profsStr, "<tt:VideoEncoderConfiguration")
+	if audioSrcIdx < 0 || videoEncIdx < 0 || audioSrcIdx > videoEncIdx {
+		t.Fatalf("expected AudioSourceConfiguration before VideoEncoderConfiguration in tt:Profile XSD order, got:\n%s", profsStr)
+	}
 
 	uriResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
 		`<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_2</trt:ProfileToken></trt:GetStreamUri>`)
@@ -528,7 +539,46 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 		t.Fatalf("expected rtsp://127.0.0.1:8554/office_camera_sub for profile_2, status=%d err=%v body=%s", status, err, string(uriResp))
 	}
 
-	// 2. Single-source Wyze KVS passthrough camera advertises G711 8000 for profile_1 and AAC 16000 for derived profile_2.
+	// Verify audio source/encoder SOAP endpoints on Nest camera.
+	audioSrcsResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioSourceConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(audioSrcsResp), `token="audio_src_1"`) {
+		t.Fatalf("GetAudioSourceConfigurations failed: status=%d err=%v body=%s", status, err, string(audioSrcsResp))
+	}
+	audioSrcResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>audio_src_1</trt:ConfigurationToken></trt:GetAudioSourceConfiguration>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(audioSrcResp), `token="audio_src_1"`) {
+		t.Fatalf("GetAudioSourceConfiguration failed: status=%d err=%v body=%s", status, err, string(audioSrcResp))
+	}
+	badAudioSrcResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>audio_src_99</trt:ConfigurationToken></trt:GetAudioSourceConfiguration>`)
+	if err != nil || status != http.StatusBadRequest || !strings.Contains(string(badAudioSrcResp), "ter:NoConfig") {
+		t.Fatalf("expected ter:NoConfig for unknown audio source config, got status=%d err=%v body=%s", status, err, string(badAudioSrcResp))
+	}
+
+	audioEncsResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioEncoderConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(audioEncsResp), `token="audio_enc_1"`) || !strings.Contains(string(audioEncsResp), "<tt:Multicast>") || !strings.Contains(string(audioEncsResp), "<tt:SessionTimeout>PT60S</tt:SessionTimeout>") {
+		t.Fatalf("GetAudioEncoderConfigurations failed: status=%d err=%v body=%s", status, err, string(audioEncsResp))
+	}
+	audioEncResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>audio_enc_1</trt:ConfigurationToken></trt:GetAudioEncoderConfiguration>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(audioEncResp), `token="audio_enc_1"`) {
+		t.Fatalf("GetAudioEncoderConfiguration failed: status=%d err=%v body=%s", status, err, string(audioEncResp))
+	}
+	badAudioEncResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>audio_enc_99</trt:ConfigurationToken></trt:GetAudioEncoderConfiguration>`)
+	if err != nil || status != http.StatusBadRequest || !strings.Contains(string(badAudioEncResp), "ter:NoConfig") {
+		t.Fatalf("expected ter:NoConfig for unknown audio encoder config, got status=%d err=%v body=%s", status, err, string(badAudioEncResp))
+	}
+
+	audioOptsResp, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
+		`<trt:GetAudioEncoderConfigurationOptions xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK || !strings.Contains(string(audioOptsResp), "<tt:Encoding>G711</tt:Encoding>") || !strings.Contains(string(audioOptsResp), "<tt:Encoding>AAC</tt:Encoding>") {
+		t.Fatalf("GetAudioEncoderConfigurationOptions failed: status=%d err=%v body=%s", status, err, string(audioOptsResp))
+	}
+
+	// 2. Single-source Wyze KVS passthrough camera advertises G711 8000 for both profile_1 and derived profile_2 sharing audio_enc_1.
 	wyzeCam := config.Camera{
 		ID:            "wyze-1",
 		Slug:          "back_yard_cam",
@@ -553,11 +603,11 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 	if !strings.Contains(wyzeProfs, `token="profile_1"`) || !strings.Contains(wyzeProfs, `token="profile_2"`) {
 		t.Fatalf("expected both profile_1 and profile_2 for Wyze KVS camera")
 	}
-	if !strings.Contains(wyzeProfs, "<tt:Encoding>G711</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>8000</tt:SampleRate>") {
-		t.Fatalf("expected G711 8000 on profile_1 for Wyze KVS passthrough, got:\n%s", wyzeProfs)
+	if strings.Count(wyzeProfs, "<tt:Encoding>G711</tt:Encoding>") != 2 || strings.Count(wyzeProfs, "<tt:SampleRate>8000</tt:SampleRate>") != 2 {
+		t.Fatalf("expected G711 8000 on both profiles for Wyze KVS passthrough, got:\n%s", wyzeProfs)
 	}
-	if !strings.Contains(wyzeProfs, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>16000</tt:SampleRate>") {
-		t.Fatalf("expected AAC 16000 on derived profile_2 for Wyze KVS, got:\n%s", wyzeProfs)
+	if strings.Contains(wyzeProfs, `token="audio_enc_2"`) || strings.Count(wyzeProfs, `token="audio_enc_1"`) != 2 {
+		t.Fatalf("expected Wyze KVS profiles to share audio_enc_1, got:\n%s", wyzeProfs)
 	}
 
 	// 3. 1440x1440 transcoded Nest Doorbell reports 1080x1080 (BitrateLimit 2500) on profile_1

@@ -237,8 +237,24 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 		return BuildGetVideoEncoderConfigurationOptionsResponse(cam), http.StatusOK, true
 	case "GetAudioSources":
 		return BuildGetAudioSourcesResponse(cam), http.StatusOK, true
+	case "GetAudioSourceConfigurations":
+		return BuildGetAudioSourceConfigurationsResponse(cam), http.StatusOK, true
+	case "GetAudioSourceConfiguration":
+		token := params["ConfigurationToken"]
+		if xmlOut, found := BuildGetAudioSourceConfigurationResponse(cam, token); found {
+			return xmlOut, http.StatusOK, true
+		}
+		return BuildSOAPFault("ter:NoConfig", "unknown audio source configuration token: "+token), http.StatusBadRequest, true
 	case "GetAudioEncoderConfigurations":
 		return BuildGetAudioEncoderConfigurationsResponse(cam), http.StatusOK, true
+	case "GetAudioEncoderConfiguration":
+		token := params["ConfigurationToken"]
+		if xmlOut, found := BuildGetAudioEncoderConfigurationResponse(cam, token); found {
+			return xmlOut, http.StatusOK, true
+		}
+		return BuildSOAPFault("ter:NoConfig", "unknown audio encoder configuration token: "+token), http.StatusBadRequest, true
+	case "GetAudioEncoderConfigurationOptions":
+		return BuildGetAudioEncoderConfigurationOptionsResponse(cam), http.StatusOK, true
 	case "GetStreamUri":
 		token := params["ProfileToken"]
 		if token == "profile_2" && !HasSubProfile(cam) {

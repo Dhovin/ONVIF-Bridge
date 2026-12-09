@@ -208,9 +208,9 @@ func IsFFmpegNativeSource(rawURL string) bool {
 	return false
 }
 
-// BuildTranscodeStreamSource constructs a go2rtc ffmpeg: source that normalizes resolution,
-// H.264 video (optionally bitrate-capped), and optional AAC 16kHz mono audio for UniFi Protect.
-func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int, bitrate string) string {
+// buildTranscodeStreamSourceWithAudio constructs a go2rtc ffmpeg: source that normalizes
+// resolution, H.264 video (optionally bitrate-capped), and optional audio codec/preset.
+func buildTranscodeStreamSourceWithAudio(inputRef, audioCodec string, targetHeight int, bitrate string) string {
 	var sb strings.Builder
 	sb.WriteString("ffmpeg:")
 	sb.WriteString(strings.TrimSpace(inputRef))
@@ -225,10 +225,21 @@ func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight
 		sb.WriteString("#bitrate=")
 		sb.WriteString(b)
 	}
-	if audioEnabled {
-		sb.WriteString("#audio=aac/16000")
+	if a := strings.TrimSpace(audioCodec); a != "" {
+		sb.WriteString("#audio=")
+		sb.WriteString(a)
 	}
 	return sb.String()
+}
+
+// BuildTranscodeStreamSource constructs a go2rtc ffmpeg: source that normalizes resolution,
+// H.264 video (optionally bitrate-capped), and optional AAC 16kHz mono audio for UniFi Protect.
+func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int, bitrate string) string {
+	audioCodec := ""
+	if audioEnabled {
+		audioCodec = "aac/16000"
+	}
+	return buildTranscodeStreamSourceWithAudio(inputRef, audioCodec, targetHeight, bitrate)
 }
 
 // BuildStreamSource applies optional H.264/AAC transcoding wrapper for UniFi Protect compatibility.
@@ -293,7 +304,15 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		if subTargetH <= 0 || subTargetH > 720 {
 			subTargetH = 360
 		}
-		out[cam.Slug+"_sub"] = BuildTranscodeStreamSource(subInputRef, cam.AudioEnabled, subTargetH, "512k")
+		audioCodec := ""
+		if cam.AudioEnabled {
+			if cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
+				audioCodec = "copy"
+			} else {
+				audioCodec = "aac/16000"
+			}
+		}
+		out[cam.Slug+"_sub"] = buildTranscodeStreamSourceWithAudio(subInputRef, audioCodec, subTargetH, "512k")
 	}
 
 	return out

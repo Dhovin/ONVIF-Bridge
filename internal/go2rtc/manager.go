@@ -168,13 +168,14 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 		cfg.Log["webrtc"] = "trace"
 	}
 	hw := m.HardwareStatus(st.Settings.HWAccel)
-	h264Args := "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -bf 0 -fps_mode passthrough -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"
+	h264Args := "-c:v libx264 -g 30 -keyint_min 30 -sc_threshold 0 -bf 0 -fps_mode vfr -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"
 	if hw.Active == config.HWAccelNVENC {
-		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode passthrough -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v vbr -no-scenecut 1 -forced-idr 1 -zerolatency 1 -pix_fmt:v yuv420p"
+		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode vfr -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v vbr -no-scenecut 1 -forced-idr 1 -zerolatency 1 -pix_fmt:v yuv420p"
 	}
 	cfg.FFmpeg = map[string]string{
-		"rtsp": "-use_wallclock_as_timestamps 1 -fflags +discardcorrupt+nobuffer -flags low_delay -timeout {timeout} -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
+		"rtsp": "-fflags +discardcorrupt+nobuffer -flags low_delay -timeout 15000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
 		"h264": h264Args,
+		"aac":  "-c:a aac -b:a 64k -af aresample=async=1:first_pts=0",
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)
