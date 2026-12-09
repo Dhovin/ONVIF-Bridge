@@ -24,12 +24,13 @@ type SelfTestStep struct {
 
 // SelfTestResult is the complete diagnostic report returned by RunSelfTest.
 type SelfTestResult struct {
-	Passed      bool           `json:"passed"`
-	TargetURL   string         `json:"target_url"`
-	MACAddress  string         `json:"mac_address,omitempty"`
-	StreamURI   string         `json:"stream_uri,omitempty"`
-	SnapshotURI string         `json:"snapshot_uri,omitempty"`
-	Steps       []SelfTestStep `json:"steps"`
+	Passed       bool           `json:"passed"`
+	TargetURL    string         `json:"target_url"`
+	MACAddress   string         `json:"mac_address,omitempty"`
+	StreamURI    string         `json:"stream_uri,omitempty"`
+	SubStreamURI string         `json:"sub_stream_uri,omitempty"`
+	SnapshotURI  string         `json:"snapshot_uri,omitempty"`
+	Steps        []SelfTestStep `json:"steps"`
 }
 
 // RunSelfTest executes a full UniFi Protect adoption sequence against a virtual ONVIF camera.
@@ -110,6 +111,7 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 	// 5. GetProfiles
 	start = time.Now()
 	profBody, status, err := postSOAP(ctx, httpClient, mediaURL, username, password, `<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	hasSub := strings.Contains(string(profBody), "profile_2")
 	step = SelfTestStep{Name: "GetProfiles", Elapsed: time.Since(start).Round(time.Millisecond).String()}
 	if err != nil || status != http.StatusOK || !strings.Contains(string(profBody), "profile_1") {
 		step.Passed = false
@@ -117,18 +119,22 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 		res.Passed = false
 	} else {
 		step.Passed = true
-		step.Detail = "profile_1 (H264) returned"
+		if hasSub {
+			step.Detail = "profile_1 (Main) + profile_2 (Sub) returned"
+		} else {
+			step.Detail = "profile_1 (H264) returned"
+		}
 	}
 	res.Steps = append(res.Steps, step)
 
-	// 6. GetStreamUri
+	// 6. GetStreamUri (Main / profile_1)
 	start = time.Now()
 	streamBody, status, err := postSOAP(ctx, httpClient, mediaURL, username, password, `
       <trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
         <trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>
         <trt:ProfileToken>profile_1</trt:ProfileToken>
       </trt:GetStreamUri>`)
-	step = SelfTestStep{Name: "GetStreamUri", Elapsed: time.Since(start).Round(time.Millisecond).String()}
+	step = SelfTestStep{Name: "GetStreamUri (Main / profile_1)", Elapsed: time.Since(start).Round(time.Millisecond).String()}
 	streamURI := extractXMLText(streamBody, "Uri")
 	if err != nil || status != http.StatusOK || !strings.HasPrefix(streamURI, "rtsp://") {
 		step.Passed = false
@@ -140,6 +146,28 @@ func RunSelfTest(ctx context.Context, deviceServiceURL, username, password strin
 		res.StreamURI = streamURI
 	}
 	res.Steps = append(res.Steps, step)
+
+	// 6b. GetStreamUri (Sub / profile_2) when Sub profile is advertised
+	if hasSub {
+		start = time.Now()
+		subStreamBody, subStatus, subErr := postSOAP(ctx, httpClient, mediaURL, username, password, `
+      <trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">
+        <trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>
+        <trt:ProfileToken>profile_2</trt:ProfileToken>
+      </trt:GetStreamUri>`)
+		subStep := SelfTestStep{Name: "GetStreamUri (Sub / profile_2)", Elapsed: time.Since(start).Round(time.Millisecond).String()}
+		subURI := extractXMLText(subStreamBody, "Uri")
+		if subErr != nil || subStatus != http.StatusOK || !strings.HasPrefix(subURI, "rtsp://") {
+			subStep.Passed = false
+			subStep.Detail = fmt.Sprintf("status=%d uri=%q err=%v", subStatus, subURI, subErr)
+			res.Passed = false
+		} else {
+			subStep.Passed = true
+			subStep.Detail = subURI
+			res.SubStreamURI = subURI
+		}
+		res.Steps = append(res.Steps, subStep)
+	}
 
 	// 7. GetSnapshotUri + HTTP JPEG fetch
 	start = time.Now()

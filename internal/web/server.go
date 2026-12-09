@@ -855,6 +855,10 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			remoteAddr = firstNonEmptyRemote(mainStat.Producers)
 		}
 
+		subMode := "derived"
+		if strings.TrimSpace(c.SubStreamURL) != "" {
+			subMode = "native"
+		}
 		camsOut = append(camsOut, map[string]any{
 			"id":                   c.ID,
 			"slug":                 c.Slug,
@@ -869,8 +873,10 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"stream_backend":       c.Metadata["stream_backend"],
 			"main_stream_redacted": logging.RedactURL(c.MainStreamURL),
 			"sub_stream_redacted":  logging.RedactURL(c.SubStreamURL),
+			"sub_stream_mode":      subMode,
 			"onvif_url":            rt.ONVIFURL,
 			"rtsp_main_url":        rt.RTSPMainURL,
+			"rtsp_sub_url":         rt.RTSPSubURL,
 			"discovery_hidden":     c.DiscoveryHidden,
 			"adopted_by":           c.AdoptedBy,
 			"remote_addr":          remoteAddr,

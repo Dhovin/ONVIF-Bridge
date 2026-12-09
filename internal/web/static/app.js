@@ -104,7 +104,7 @@ function renderCameras(cams) {
         <div class="cam-title-row">
           <div>
             <h3>${esc(c.name)}</h3>
-            <div class="cam-meta">${esc(c.manufacturer)} ${esc(c.model)} &bull; ${c.width}x${c.height}</div>
+            <div class="cam-meta">${esc(c.manufacturer)} ${esc(c.model)} &bull; Main ${c.width}x${c.height}${rt.rtsp_sub_url ? ` &bull; Sub ${c.sub_width || 640}x${c.sub_height || 360}` : ""}</div>
           </div>
           <button class="btn sm ${c.enabled ? "secondary" : "primary"}" data-toggle="${c.id}">
             ${c.enabled ? "Disable" : "Enable"}
@@ -115,7 +115,8 @@ function renderCameras(cams) {
           <div class="adopt-row"><span>UniFi IP:Port</span><div><code>${esc(addr)}</code> <button class="copy-btn" data-copy="${esc(addr)}">Copy</button></div></div>
           <div class="adopt-row"><span>Credentials</span><div><code>${esc(rt.effective_user)} / ${esc(rt.effective_pass)}</code> <button class="copy-btn" data-copy="${esc(rt.effective_pass)}">Copy Pass</button></div></div>
           <div class="adopt-row"><span>Virtual MAC</span><div><code>${esc(ep.VirtualMAC)}</code> <button class="copy-btn" data-copy="${esc(ep.VirtualMAC)}">Copy</button></div></div>
-          <div class="adopt-row"><span>RTSP</span><div><code>${esc(rt.rtsp_main_url)}</code> <button class="copy-btn" data-copy="${esc(rt.rtsp_main_url)}">Copy</button></div></div>
+          <div class="adopt-row"><span>RTSP Main</span><div><code>${esc(rt.rtsp_main_url)}</code> <button class="copy-btn" data-copy="${esc(rt.rtsp_main_url)}">Copy</button></div></div>
+          ${rt.rtsp_sub_url ? `<div class="adopt-row"><span>RTSP Sub (${c.sub_stream_url ? "native" : "auto"})</span><div><code>${esc(rt.rtsp_sub_url)}</code> <button class="copy-btn" data-copy="${esc(rt.rtsp_sub_url)}">Copy</button></div></div>` : ""}
         </div>
         <div class="cam-actions">
           <button class="btn sm primary" data-test="${c.id}">Test ONVIF</button>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -377,10 +378,15 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 				cam.FirmwareVersion = d.FirmwareVersion
 			}
 			cam.MainStreamURL = d.MainStreamURL
-			cam.SubStreamURL = d.SubStreamURL
+			if strings.TrimSpace(d.SubStreamURL) != "" {
+				cam.SubStreamURL = d.SubStreamURL
+			} else if strings.HasPrefix(cam.SubStreamURL, "wyze://") {
+				cam.SubStreamURL = ""
+			}
 			if d.Width > 0 && d.Height > 0 {
 				cam.Width = d.Width
 				cam.Height = d.Height
+				cam.SubWidth, cam.SubHeight = proportionalSubDimensions(d.Width, d.Height)
 			}
 			prevMigrated := cam.Metadata["nest_transcode_migrated"]
 			cam.Online = d.Online
@@ -411,6 +417,9 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			}
 			meta["nest_transcode_migrated"] = "true"
 		}
+		w := intOrDefault(d.Width, 1920)
+		h := intOrDefault(d.Height, 1080)
+		sw, sh := proportionalSubDimensions(w, h)
 		cam := config.Camera{
 			ID:               id,
 			Slug:             s.uniqueSlugLocked(d.Name, id),
@@ -427,10 +436,10 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			ONVIFPort:        s.nextFreePortLocked(),
 			MainStreamURL:    d.MainStreamURL,
 			SubStreamURL:     d.SubStreamURL,
-			Width:            intOrDefault(d.Width, 1920),
-			Height:           intOrDefault(d.Height, 1080),
-			SubWidth:         640,
-			SubHeight:        360,
+			Width:            w,
+			Height:           h,
+			SubWidth:         sw,
+			SubHeight:        sh,
 			FPS:              20,
 			AudioEnabled:     true,
 			CodecMode:        codecMode,
@@ -446,6 +455,19 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 		return nil, err
 	}
 	return results, nil
+}
+
+func proportionalSubDimensions(w, h int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return 640, 360
+	}
+	sh := 360
+	sw := int(math.Round(float64(w) * float64(sh) / float64(h)))
+	sw = (sw + 1) &^ 1
+	if sw < 160 {
+		sw = 160
+	}
+	return sw, sh
 }
 
 // DeterministicUUID generates a stable UUIDv5 from provider and device ID.

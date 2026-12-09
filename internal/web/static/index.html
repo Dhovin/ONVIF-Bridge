@@ -358,7 +358,8 @@
           <input type="text" id="editCamMainUrl" required>
         </label>
         <label>Sub Stream URL
-          <input type="text" id="editCamSubUrl">
+          <input type="text" id="editCamSubUrl" placeholder="Leave blank to auto-derive low-res 360p substream for ONVIF profile_2">
+          <small class="muted">Account sync fills this automatically when a provider offers a native substream (e.g. Wyze P2P); otherwise ONVIF Bridge derives a 360p stream for UniFi Protect.</small>
         </label>
         <div class="modal-actions">
           <button type="button" class="btn secondary" data-close="modalEditCam">Cancel</button>

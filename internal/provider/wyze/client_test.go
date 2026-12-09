@@ -291,6 +291,7 @@ func TestBridgeModeDiscovery(t *testing.T) {
 						"product_model": "WYZEC1-JZ",
 						"enabled":       true,
 						"webrtc":        false,
+						"substream":     true,
 						"is_2k":         false,
 					},
 				},
@@ -324,7 +325,7 @@ func TestBridgeModeDiscovery(t *testing.T) {
 	if cams[0].Metadata["stream_backend"] != "wyze-bridge-kvs" {
 		t.Fatalf("expected wyze-bridge-kvs, got %q", cams[0].Metadata["stream_backend"])
 	}
-	if cams[1].MainStreamURL != "rtsp://127.0.0.1:8554/legacy-cam" || cams[1].Metadata["stream_backend"] != "wyze-bridge-rtsp" {
+	if cams[1].MainStreamURL != "rtsp://127.0.0.1:8554/legacy-cam" || cams[1].SubStreamURL != "rtsp://127.0.0.1:8554/legacy-cam-sd" || cams[1].Metadata["stream_backend"] != "wyze-bridge-rtsp" {
 		t.Fatalf("unexpected RTSP bridge cam: %+v", cams[1])
 	}
 }

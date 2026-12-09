@@ -140,6 +140,19 @@ func TestVirtualCameraSOAPHandshakeAndDistinctMACs(t *testing.T) {
 	if !strings.Contains(res.StreamURI, "rtsp://127.0.0.1:8554/front_main") {
 		t.Fatalf("unexpected StreamURI: %s", res.StreamURI)
 	}
+	if !strings.Contains(res.SubStreamURI, "rtsp://127.0.0.1:8554/front_sub") {
+		t.Fatalf("expected SubStreamURI ending in /front_sub, got %q", res.SubStreamURI)
+	}
+	hasSubStep := false
+	for _, stp := range res.Steps {
+		if stp.Name == "GetStreamUri (Sub / profile_2)" && stp.Passed {
+			hasSubStep = true
+			break
+		}
+	}
+	if !hasSubStep {
+		t.Fatalf("expected passing 'GetStreamUri (Sub / profile_2)' selftest step, got %+v", res.Steps)
+	}
 
 	// Verify unknown profile returns ter:NoProfile fault instead of 500
 	badProf, status, err := postSOAP(context.Background(), &http.Client{}, srv1.baseURL()+"/onvif/media_service", "onvif", "secretpass",
@@ -545,6 +558,36 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 	}
 	if !strings.Contains(wyzeProfs, "<tt:Encoding>AAC</tt:Encoding>") || !strings.Contains(wyzeProfs, "<tt:SampleRate>16000</tt:SampleRate>") {
 		t.Fatalf("expected AAC 16000 on derived profile_2 for Wyze KVS, got:\n%s", wyzeProfs)
+	}
+
+	// 3. 1440x1440 transcoded Nest Doorbell reports 1080x1080 (BitrateLimit 2500) on profile_1
+	// and proportional 360x360 (BitrateLimit 512) on derived profile_2.
+	doorbellCam := config.Camera{
+		ID:            "nest-db",
+		Slug:          "front_door_doorbell",
+		Provider:      "nest",
+		Name:          "Front Door doorbell",
+		Model:         "Nest Doorbell",
+		MainStreamURL: "nest:?device_id=db1",
+		Width:         1440,
+		Height:        1440,
+		FPS:           20,
+		AudioEnabled:  true,
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	}
+	dbProfs := BuildGetProfilesResponse(doorbellCam)
+	for _, want := range []string{
+		"<tt:Width>1080</tt:Width>",
+		"<tt:Height>1080</tt:Height>",
+		"<tt:BitrateLimit>2500</tt:BitrateLimit>",
+		"<tt:Width>360</tt:Width>",
+		"<tt:Height>360</tt:Height>",
+		"<tt:BitrateLimit>512</tt:BitrateLimit>",
+	} {
+		if !strings.Contains(dbProfs, want) {
+			t.Fatalf("expected %s in transcoded doorbell GetProfiles response, got:\n%s", want, dbProfs)
+		}
 	}
 }
 

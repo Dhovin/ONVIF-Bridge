@@ -22,6 +22,8 @@ type BridgeCamera struct {
 	ProductModel string `json:"product_model"`
 	FirmwareVer  string `json:"firmware_ver"`
 	RTSPURL      string `json:"rtsp_url"`
+	RTSPSubURL   string `json:"rtsp_sub_url"`
+	Substream    bool   `json:"substream"`
 	Enabled      bool   `json:"enabled"`
 	Connected    bool   `json:"connected"`
 	WebRTC       bool   `json:"webrtc"`

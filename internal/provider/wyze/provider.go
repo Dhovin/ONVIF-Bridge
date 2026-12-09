@@ -267,7 +267,13 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 				backend = "wyze-bridge-rtsp"
 				mainURL = fmt.Sprintf("rtsp://%s:8554/%s", bridgeHost, uriSlug)
 			}
-			subURL = ""
+			if hasBC && strings.TrimSpace(bc.RTSPSubURL) != "" {
+				subURL = strings.TrimSpace(bc.RTSPSubURL)
+			} else if hasBC && bc.Substream && !bc.WebRTC {
+				subURL = fmt.Sprintf("rtsp://%s:8554/%s-sd", bridgeHost, uriSlug)
+			} else {
+				subURL = ""
+			}
 			if (hasBC && bc.Is2K) || Is2KModel(d.ProductModel) {
 				width, height = 2560, 1440
 			}

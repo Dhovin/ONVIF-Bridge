@@ -159,3 +159,75 @@ func TestNestCameraDefaultsToTranscodeAndPreservesUserOverride(t *testing.T) {
 		t.Fatalf("expected user CodecMode override and migration flag preserved across re-sync, got %+v", reSynced[0])
 	}
 }
+
+func TestSyncSubStreamAndProportionalDimensions(t *testing.T) {
+	dir := t.TempDir()
+	boot := testBootstrap(dir)
+	st, err := New(dir, boot)
+	if err != nil {
+		t.Fatalf("New store failed: %v", err)
+	}
+
+	discovered := []provider.DiscoveredCamera{
+		{
+			DeviceID:      "db-1",
+			Name:          "Front Doorbell",
+			Manufacturer:  "Google Nest",
+			Model:         "Nest Doorbell",
+			MainStreamURL: "nest:?device_id=db-1",
+			Width:         1440,
+			Height:        1440,
+			Online:        true,
+		},
+		{
+			DeviceID:      "2CAA8E998877",
+			Name:          "Back Yard Cam",
+			Manufacturer:  "Wyze",
+			Model:         "HL_CAM4",
+			HardwareMAC:   "2CAA8E998877",
+			MainStreamURL: "wyze://10.1.20.46?subtype=hd",
+			SubStreamURL:  "wyze://10.1.20.46?subtype=sd",
+			Width:         2560,
+			Height:        1440,
+			Online:        true,
+		},
+	}
+
+	cams, err := st.UpsertDiscoveredCameras("acc-1", "mixed", discovered)
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredCameras failed: %v", err)
+	}
+	if cams[0].SubWidth != 360 || cams[0].SubHeight != 360 {
+		t.Fatalf("expected 1440x1440 doorbell proportional sub 360x360, got %dx%d", cams[0].SubWidth, cams[0].SubHeight)
+	}
+	if cams[1].SubWidth != 640 || cams[1].SubHeight != 360 {
+		t.Fatalf("expected 2560x1440 cam proportional sub 640x360, got %dx%d", cams[1].SubWidth, cams[1].SubHeight)
+	}
+	if cams[1].SubStreamURL != "wyze://10.1.20.46?subtype=sd" {
+		t.Fatalf("expected native wyze SubStreamURL stored on sync, got %q", cams[1].SubStreamURL)
+	}
+
+	// Custom manual SubStreamURL on single-stream camera is preserved across account sync.
+	if _, err := st.UpdateCamera(cams[0].ID, func(c *config.Camera) error {
+		c.SubStreamURL = "rtsp://192.168.10.99/custom_sub"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateCamera failed: %v", err)
+	}
+
+	// Re-sync: switches Wyze from wyze:// to single-stream native-kvs (must clear stale wyze:// sub URL)
+	// while preserving custom rtsp:// sub URL on doorbell and updating offered substreams.
+	discovered[1].MainStreamURL = "webrtc:http://127.0.0.1:8100/api/wyze/signaling/2CAA8E998877?kvs#format=wyze"
+	discovered[1].SubStreamURL = ""
+
+	reSynced, err := st.UpsertDiscoveredCameras("acc-1", "mixed", discovered)
+	if err != nil {
+		t.Fatalf("re-sync failed: %v", err)
+	}
+	if reSynced[0].SubStreamURL != "rtsp://192.168.10.99/custom_sub" {
+		t.Fatalf("expected custom user SubStreamURL preserved on single-stream sync, got %q", reSynced[0].SubStreamURL)
+	}
+	if reSynced[1].SubStreamURL != "" {
+		t.Fatalf("expected stale wyze:// SubStreamURL cleared when switching to single-stream KVS, got %q", reSynced[1].SubStreamURL)
+	}
+}

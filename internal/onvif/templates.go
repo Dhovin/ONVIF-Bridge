@@ -273,15 +273,49 @@ func profileGovLength(cam config.Camera, isSub bool, fps int) int {
 	return fps
 }
 
+func mainDimensions(cam config.Camera) (int, int) {
+	w, h := cam.Width, cam.Height
+	if w <= 0 {
+		w = 1920
+	}
+	if h <= 0 {
+		h = 1080
+	}
+	if cam.CodecMode == config.CodecTranscodeH264 && h > 1080 {
+		w = ((w * 1080 / h) + 1) &^ 1
+		if w < 160 {
+			w = 160
+		}
+		h = 1080
+	}
+	return w, h
+}
+
 func subDimensions(cam config.Camera) (int, int) {
 	sw, sh := cam.SubWidth, cam.SubHeight
-	if sw <= 0 {
-		sw = 640
+	if sw > 0 && sh > 0 {
+		return sw, sh
 	}
-	if sh <= 0 {
-		sh = 360
+	mw, mh := mainDimensions(cam)
+	sh = 360
+	sw = ((mw * sh / mh) + 1) &^ 1
+	if sw < 160 {
+		sw = 160
 	}
 	return sw, sh
+}
+
+func profileVideoBitrate(cam config.Camera, isSub bool) int {
+	if isSub {
+		if cam.CodecMode == config.CodecTranscodeH264 || strings.TrimSpace(cam.SubStreamURL) == "" {
+			return 512
+		}
+		return 768
+	}
+	if cam.CodecMode == config.CodecTranscodeH264 {
+		return 2500
+	}
+	return 4096
 }
 
 func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub bool) string {
@@ -349,21 +383,23 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub 
 }
 
 func BuildGetProfilesResponse(cam config.Camera) string {
+	mw, mh := mainDimensions(cam)
 	var sb strings.Builder
 	sb.WriteString("<trt:GetProfilesResponse>")
-	sb.WriteString(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096, false))
+	sb.WriteString(profileXML(cam, "profile_1", "MainStream", mw, mh, profileVideoBitrate(cam, false), false))
 	if HasSubProfile(cam) {
 		sw, sh := subDimensions(cam)
-		sb.WriteString(profileXML(cam, "profile_2", "SubStream", sw, sh, 768, true))
+		sb.WriteString(profileXML(cam, "profile_2", "SubStream", sw, sh, profileVideoBitrate(cam, true), true))
 	}
 	sb.WriteString("</trt:GetProfilesResponse>")
 	return soapEnvelope(sb.String())
 }
 
 func BuildGetProfileResponse(cam config.Camera, token string) (string, bool) {
+	mw, mh := mainDimensions(cam)
 	switch token {
 	case "", "profile_1":
-		inner := strings.ReplaceAll(profileXML(cam, "profile_1", "MainStream", cam.Width, cam.Height, 4096, false), "<trt:Profiles", "<trt:Profile")
+		inner := strings.ReplaceAll(profileXML(cam, "profile_1", "MainStream", mw, mh, profileVideoBitrate(cam, false), false), "<trt:Profiles", "<trt:Profile")
 		inner = strings.ReplaceAll(inner, "</trt:Profiles>", "</trt:Profile>")
 		return soapEnvelope("<trt:GetProfileResponse>" + inner + "</trt:GetProfileResponse>"), true
 	case "profile_2":
@@ -371,7 +407,7 @@ func BuildGetProfileResponse(cam config.Camera, token string) (string, bool) {
 			return "", false
 		}
 		sw, sh := subDimensions(cam)
-		inner := strings.ReplaceAll(profileXML(cam, "profile_2", "SubStream", sw, sh, 768, true), "<trt:Profiles", "<trt:Profile")
+		inner := strings.ReplaceAll(profileXML(cam, "profile_2", "SubStream", sw, sh, profileVideoBitrate(cam, true), true), "<trt:Profiles", "<trt:Profile")
 		inner = strings.ReplaceAll(inner, "</trt:Profiles>", "</trt:Profile>")
 		return soapEnvelope("<trt:GetProfileResponse>" + inner + "</trt:GetProfileResponse>"), true
 	default:
@@ -413,6 +449,7 @@ func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
 	if fps <= 0 {
 		fps = 20
 	}
+	mw, mh := mainDimensions(cam)
 	var sb strings.Builder
 	sb.WriteString("<trt:GetVideoEncoderConfigurationsResponse>")
 	sb.WriteString(fmt.Sprintf(`
@@ -425,11 +462,11 @@ func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
         <tt:RateControl>
           <tt:FrameRateLimit>%d</tt:FrameRateLimit>
           <tt:EncodingInterval>1</tt:EncodingInterval>
-          <tt:BitrateLimit>4096</tt:BitrateLimit>
+          <tt:BitrateLimit>%d</tt:BitrateLimit>
         </tt:RateControl>
         <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
         <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-      </trt:Configurations>`, cam.Width, cam.Height, fps, profileGovLength(cam, false, fps)))
+      </trt:Configurations>`, mw, mh, fps, profileVideoBitrate(cam, false), profileGovLength(cam, false, fps)))
 	if HasSubProfile(cam) {
 		sw, sh := subDimensions(cam)
 		sb.WriteString(fmt.Sprintf(`
@@ -442,24 +479,26 @@ func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
         <tt:RateControl>
           <tt:FrameRateLimit>%d</tt:FrameRateLimit>
           <tt:EncodingInterval>1</tt:EncodingInterval>
-          <tt:BitrateLimit>768</tt:BitrateLimit>
+          <tt:BitrateLimit>%d</tt:BitrateLimit>
         </tt:RateControl>
         <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
         <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-      </trt:Configurations>`, sw, sh, fps, profileGovLength(cam, true, fps)))
+      </trt:Configurations>`, sw, sh, fps, profileVideoBitrate(cam, true), profileGovLength(cam, true, fps)))
 	}
 	sb.WriteString("</trt:GetVideoEncoderConfigurationsResponse>")
 	return soapEnvelope(sb.String())
 }
 
 func BuildGetVideoEncoderConfigurationOptionsResponse(cam config.Camera) string {
+	mw, mh := mainDimensions(cam)
+	sw, sh := subDimensions(cam)
 	return soapEnvelope(fmt.Sprintf(`
     <trt:GetVideoEncoderConfigurationOptionsResponse>
       <trt:Options>
         <tt:QualityRange><tt:Min>1</tt:Min><tt:Max>10</tt:Max></tt:QualityRange>
         <tt:H264>
           <tt:ResolutionsAvailable><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:ResolutionsAvailable>
-          <tt:ResolutionsAvailable><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:ResolutionsAvailable>
+          <tt:ResolutionsAvailable><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:ResolutionsAvailable>
           <tt:GovLengthRange><tt:Min>1</tt:Min><tt:Max>120</tt:Max></tt:GovLengthRange>
           <tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>30</tt:Max></tt:FrameRateRange>
           <tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>
@@ -467,7 +506,7 @@ func BuildGetVideoEncoderConfigurationOptionsResponse(cam config.Camera) string 
           <tt:H264ProfilesSupported>High</tt:H264ProfilesSupported>
         </tt:H264>
       </trt:Options>
-    </trt:GetVideoEncoderConfigurationOptionsResponse>`, cam.Width, cam.Height))
+    </trt:GetVideoEncoderConfigurationOptionsResponse>`, mw, mh, sw, sh))
 }
 
 func BuildGetAudioSourcesResponse(cam config.Camera) string {
