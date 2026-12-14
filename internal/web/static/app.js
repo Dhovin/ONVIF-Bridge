@@ -646,6 +646,7 @@ function openEditModal(id) {
   $("editCamIP").value = c.assigned_ip || "";
   $("editCamCodec").value = c.codec_mode || "passthrough";
   $("editCamAudio").checked = !!c.audio_enabled;
+  $("editCamKeepAlive").checked = !!c.keep_alive;
   $("editCamMainUrl").value = c.main_stream_url;
   $("editCamSubUrl").value = c.sub_stream_url || "";
   $("modalEditCam").classList.remove("hidden");
@@ -663,6 +664,7 @@ $("editCamForm").addEventListener("submit", async (e) => {
         assigned_ip: $("editCamIP").value.trim(),
         codec_mode: $("editCamCodec").value,
         audio_enabled: $("editCamAudio").checked,
+        keep_alive: $("editCamKeepAlive").checked,
         main_stream_url: $("editCamMainUrl").value.trim(),
         sub_stream_url: $("editCamSubUrl").value.trim(),
       }),
@@ -770,16 +772,25 @@ async function loadDiagnostics() {
           </thead>
           <tbody>
             ${cams.map((c) => {
-              const errText = c.last_snapshot_error || c.error || "";
+              const errText = c.last_snapshot_error || c.keep_alive_error || c.error || "";
               const medias = (c.active_medias || []).join(", ");
+              const kaBadge = !c.keep_alive_enabled
+                ? `<span class="badge">Keep-Alive: Off</span>`
+                : c.keep_alive_active
+                  ? `<span class="badge ok">Keep-Alive: Warm</span>`
+                  : `<span class="badge warn">Keep-Alive: Reconnecting${c.keep_alive_reconnects ? ` (${c.keep_alive_reconnects})` : ""}</span>`;
+              const extMain = Number.isFinite(c.external_main_consumers) ? c.external_main_consumers : c.main_consumers;
               return `
                 <tr>
-                  <td><strong>${esc(c.name)}</strong><div class="muted">${esc(c.provider.toUpperCase())} ${esc(c.model || "")}</div></td>
+                  <td><strong>${esc(c.name)}</strong><div class="muted">${esc(c.provider.toUpperCase())} ${esc(c.model || "")}</div><div style="margin-top:4px;">${kaBadge}</div></td>
                   <td><code>${esc(c.stream_backend || "--")}</code></td>
-                  <td>Main: ${c.main_producers}P / ${c.main_consumers}C<br>Sub: ${c.sub_consumers}C${medias ? `<div class="muted">${esc(medias)}</div>` : ""}</td>
+                  <td>Main: ${c.main_producers}P / ${extMain} Ext (${c.main_consumers} Total)<br>Sub: ${c.sub_consumers}C${medias ? `<div class="muted">${esc(medias)}</div>` : ""}</td>
                   <td>${c.bytes_recv || 0} / ${c.bytes_send || 0}</td>
                   <td>${errText ? `<span style="color:var(--err)">${esc(errText)}</span>` : `<span class="badge ok">${c.running ? "Healthy" : "Stopped"}</span>`}</td>
-                  <td><button class="btn sm primary" data-probe="${esc(c.id)}">Probe Feed</button></td>
+                  <td style="white-space:nowrap;">
+                    <button class="btn sm primary" data-probe="${esc(c.id)}">Probe Feed</button>
+                    <button class="btn sm secondary" data-reconnect="${esc(c.id)}">Reconnect</button>
+                  </td>
                 </tr>
               `;
             }).join("")}
@@ -788,6 +799,9 @@ async function loadDiagnostics() {
       `;
       feedsEl.querySelectorAll("[data-probe]").forEach((btn) => {
         btn.addEventListener("click", () => probeFeed(btn.dataset.probe, btn));
+      });
+      feedsEl.querySelectorAll("[data-reconnect]").forEach((btn) => {
+        btn.addEventListener("click", () => reconnectFeed(btn.dataset.reconnect, btn));
       });
     }
 
@@ -812,6 +826,20 @@ async function probeFeed(id, btn) {
     await loadDiagnostics();
   } catch (err) {
     outEl.textContent = "Probe failed: " + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function reconnectFeed(id, btn) {
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/cameras/${id}/reconnect`, { method: "POST" });
+    const msg = res.status === "stream_reset" ? "Stream soft-reset triggered" : "Full go2rtc reload triggered";
+    toast(msg);
+    await loadDiagnostics();
+  } catch (err) {
+    toast("Reconnect failed: " + err.message, true);
   } finally {
     btn.disabled = false;
   }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
@@ -15,6 +16,7 @@ import (
 	"github.com/onvif-bridge/onvif-bridge/internal/netmgr"
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
+	"github.com/onvif-bridge/onvif-bridge/internal/provider/nest"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/wyze"
 	"github.com/onvif-bridge/onvif-bridge/internal/store"
 )
@@ -177,5 +179,206 @@ func TestDiagnosticsLogsDebugModeAndProbeRedaction(t *testing.T) {
 	srv.Handler().ServeHTTP(logsRec, logsReq)
 	if logsRec.Code != http.StatusOK || !strings.Contains(logsRec.Header().Get("Content-Type"), "text/plain") {
 		t.Fatalf("unexpected /api/logs?format=text response: code=%d ct=%q", logsRec.Code, logsRec.Header().Get("Content-Type"))
+	}
+}
+
+func TestNestDiagnosticsProbeKeepAliveAndSurgicalReconnect(t *testing.T) {
+	var mu sync.Mutex
+	var streamOps []string
+
+	mockGo2RTC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			w.WriteHeader(http.StatusOK)
+		case "/api/streams":
+			switch r.Method {
+			case http.MethodDelete:
+				mu.Lock()
+				streamOps = append(streamOps, "DELETE:"+r.URL.Query().Get("src"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case http.MethodPut:
+				mu.Lock()
+				streamOps = append(streamOps, "PUT:"+r.URL.Query().Get("name"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"front_doorbell_main_raw": map[string]any{
+						"producers": []map[string]any{
+							{"id": 1, "format_name": "nest/webrtc", "bytes_recv": 20480},
+						},
+						"consumers": []map[string]any{
+							{"format_name": "rtsp", "remote_addr": "127.0.0.1:41000"},
+						},
+					},
+					"front_doorbell_main": map[string]any{
+						"producers": []map[string]any{
+							{"id": 2, "format_name": "rtsp", "bytes_recv": 10240},
+						},
+						"consumers": []map[string]any{
+							{"format_name": "mp4", "remote_addr": "127.0.0.1:50001"},
+							{"format_name": "rtsp", "remote_addr": "192.168.10.1:50002"},
+						},
+					},
+				})
+			}
+		case "/api/frame.jpeg":
+			_, _ = w.Write([]byte("JPEG_NEST_BYTES"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGo2RTC.Close()
+
+	const projectID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/v4/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "ya29.SECRET_NEST_ACCESS",
+				"expires_in":   3600,
+			})
+		case "/v1/enterprises/" + projectID + "/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []map[string]any{
+					{
+						"name": "enterprises/" + projectID + "/devices/AVPHwEuDoorbell1",
+						"type": "sdm.devices.types.DOORBELL",
+						"traits": map[string]any{
+							"sdm.devices.traits.Info": map[string]any{"customName": "Front Doorbell"},
+							"sdm.devices.traits.CameraLiveStream": map[string]any{
+								"maxVideoResolution": map[string]any{"width": 1600, "height": 1200},
+								"supportedProtocols": []string{"WEB_RTC"},
+							},
+							"sdm.devices.traits.Connectivity": map[string]any{"status": "ONLINE"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGoogle.Close()
+
+	dataDir := t.TempDir()
+	boot := config.BootstrapConfig{
+		DataDir:        dataDir,
+		Go2RTCURL:      mockGo2RTC.URL,
+		Go2RTCAPIPort:  1984,
+		Go2RTCRTSPPort: 8554,
+		NetworkMode:    config.NetworkModePorts,
+		BaseONVIFPort:  8001,
+	}
+	st, err := store.New(dataDir, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.UpsertAccount(config.Account{
+		ID:       "acc-nest",
+		Provider: "nest",
+		Name:     "Google Home",
+		Credentials: map[string]string{
+			"project_id":    projectID,
+			"client_id":     "cid-nest",
+			"client_secret": "SECRET_NEST_CLIENT_SECRET",
+			"refresh_token": "1//SECRET_NEST_REFRESH",
+		},
+		Tokens: map[string]string{
+			"access_token":  "ya29.old",
+			"refresh_token": "1//SECRET_NEST_REFRESH",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cam, err := st.AddCamera(config.Camera{
+		AccountID:        "acc-nest",
+		Provider:         "nest",
+		ProviderDeviceID: "AVPHwEuDoorbell1",
+		Name:             "Front Doorbell",
+		Slug:             "front_doorbell",
+		Model:            "Nest Doorbell",
+		CodecMode:        config.CodecTranscodeH264,
+		MainStreamURL:    "nest:?client_id=cid-nest&client_secret=SECRET_NEST_CLIENT_SECRET&project_id=" + projectID + "&refresh_token=1//SECRET_NEST_REFRESH&device_id=AVPHwEuDoorbell1",
+		Enabled:          true,
+		KeepAlive:        true,
+		Metadata:         map[string]string{"stream_backend": "go2rtc-nest"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nestClient := nest.NewClient()
+	nestClient.OAuthTokenURL = mockGoogle.URL + "/oauth2/v4/token"
+	nestClient.SDMBaseURL = mockGoogle.URL
+	reg := provider.NewRegistry()
+	reg.Register(nest.NewProviderWithClient(nestClient))
+
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	g2r := go2rtc.NewManager(boot, logger)
+	nm := netmgr.NewManager(logger)
+	om := onvif.NewManager(st, g2r, nm, logger)
+	srv := NewServer(st, g2r, reg, om, logger)
+
+	// 1. Diagnostics reports keep_alive_enabled and separates external vs loopback main consumers.
+	diagReq := httptest.NewRequest(http.MethodGet, "/api/diagnostics?lines=20", nil)
+	diagRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(diagRec, diagReq)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("diagnostics failed: %d %s", diagRec.Code, diagRec.Body.String())
+	}
+	diagBody := diagRec.Body.String()
+	for _, secret := range []string{"SECRET_NEST_CLIENT_SECRET", "SECRET_NEST_REFRESH", "ya29.SECRET_NEST_ACCESS"} {
+		if strings.Contains(diagBody, secret) {
+			t.Fatalf("secret %q leaked in diagnostics: %s", secret, diagBody)
+		}
+	}
+	if !strings.Contains(diagBody, `"keep_alive_enabled":true`) || !strings.Contains(diagBody, `"external_main_consumers":1`) {
+		t.Fatalf("expected keep_alive_enabled=true and external_main_consumers=1 in diagnostics: %s", diagBody)
+	}
+
+	// 2. Probe stream includes live Nest OAuth + SDM probe without leaking secrets.
+	probeReq := httptest.NewRequest(http.MethodPost, "/api/cameras/"+cam.ID+"/probe-stream", nil)
+	probeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(probeRec, probeReq)
+	if probeRec.Code != http.StatusOK {
+		t.Fatalf("probe-stream failed: %d %s", probeRec.Code, probeRec.Body.String())
+	}
+	probeBody := probeRec.Body.String()
+	for _, secret := range []string{"SECRET_NEST_CLIENT_SECRET", "SECRET_NEST_REFRESH", "ya29.SECRET_NEST_ACCESS"} {
+		if strings.Contains(probeBody, secret) {
+			t.Fatalf("secret %q leaked in probe-stream: %s", secret, probeBody)
+		}
+	}
+	if !strings.Contains(probeBody, `"oauth_ok":true`) || !strings.Contains(probeBody, `"sdm_ok":true`) || !strings.Contains(probeBody, `"online":true`) {
+		t.Fatalf("expected oauth_ok, sdm_ok, online in probe-stream: %s", probeBody)
+	}
+
+	// 3. Reconnect performs surgical DELETE + PUT on front_doorbell_main_raw.
+	recReq := httptest.NewRequest(http.MethodPost, "/api/cameras/"+cam.ID+"/reconnect", nil)
+	recRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRec, recReq)
+	if recRec.Code != http.StatusOK || !strings.Contains(recRec.Body.String(), `"status":"stream_reset"`) {
+		t.Fatalf("expected surgical stream_reset response, got %d %s", recRec.Code, recRec.Body.String())
+	}
+	mu.Lock()
+	gotOps := append([]string(nil), streamOps...)
+	mu.Unlock()
+	if len(gotOps) != 2 || gotOps[0] != "DELETE:front_doorbell_main_raw" || gotOps[1] != "PUT:front_doorbell_main_raw" {
+		t.Fatalf("unexpected surgical reset ops: %+v", gotOps)
+	}
+
+	// 4. PUT /api/cameras/{id} toggles keep_alive cleanly.
+	updReq := httptest.NewRequest(http.MethodPut, "/api/cameras/"+cam.ID, strings.NewReader(`{"keep_alive":false}`))
+	updRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update camera failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	updatedCam, err := st.GetCamera(cam.ID)
+	if err != nil || updatedCam.KeepAlive {
+		t.Fatalf("expected keep_alive toggled to false, got %+v err=%v", updatedCam, err)
 	}
 }

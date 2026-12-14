@@ -136,16 +136,17 @@ func TestNestCameraDefaultsToTranscodeAndPreservesUserOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertDiscoveredCameras failed: %v", err)
 	}
-	if len(cams) != 1 || cams[0].CodecMode != config.CodecTranscodeH264 {
-		t.Fatalf("expected new Nest camera to default to transcode_h264, got %+v", cams)
+	if len(cams) != 1 || cams[0].CodecMode != config.CodecTranscodeH264 || !cams[0].KeepAlive {
+		t.Fatalf("expected new Nest camera to default to transcode_h264 and keep_alive=true, got %+v", cams)
 	}
-	if cams[0].Metadata["nest_transcode_migrated"] != "true" {
-		t.Fatalf("expected nest_transcode_migrated metadata flag, got %+v", cams[0].Metadata)
+	if cams[0].Metadata["nest_transcode_migrated"] != "true" || cams[0].Metadata["nest_keepalive_migrated"] != "true" {
+		t.Fatalf("expected nest migration metadata flags, got %+v", cams[0].Metadata)
 	}
 
-	// Simulate user explicitly switching back to passthrough; re-sync must preserve both user choice and migration flag.
+	// Simulate user explicitly switching back to passthrough and disabling keep_alive; re-sync must preserve both user choices and migration flags.
 	if _, err := st.UpdateCamera(cams[0].ID, func(c *config.Camera) error {
 		c.CodecMode = config.CodecPassthrough
+		c.KeepAlive = false
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateCamera failed: %v", err)
@@ -155,8 +156,9 @@ func TestNestCameraDefaultsToTranscodeAndPreservesUserOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-sync UpsertDiscoveredCameras failed: %v", err)
 	}
-	if reSynced[0].CodecMode != config.CodecPassthrough || reSynced[0].Metadata["nest_transcode_migrated"] != "true" {
-		t.Fatalf("expected user CodecMode override and migration flag preserved across re-sync, got %+v", reSynced[0])
+	if reSynced[0].CodecMode != config.CodecPassthrough || reSynced[0].KeepAlive ||
+		reSynced[0].Metadata["nest_transcode_migrated"] != "true" || reSynced[0].Metadata["nest_keepalive_migrated"] != "true" {
+		t.Fatalf("expected user CodecMode/KeepAlive overrides and migration flags preserved across re-sync, got %+v", reSynced[0])
 	}
 }
 

@@ -26,16 +26,24 @@ type CameraRuntime struct {
 }
 
 const (
-	stallZeroBytesThreshold   = 45 * time.Second
-	stallFrozenBytesThreshold = 90 * time.Second
+	stallZeroBytesThreshold   = 30 * time.Second
+	stallFrozenBytesThreshold = 45 * time.Second
+	maxConsecutiveSoftResets  = 2
 )
 
-var watchdogBackoffSteps = []time.Duration{
-	2 * time.Minute,
-	5 * time.Minute,
-	15 * time.Minute,
-	30 * time.Minute,
-}
+var (
+	softResetBackoffSteps = []time.Duration{
+		45 * time.Second,
+		2 * time.Minute,
+		5 * time.Minute,
+	}
+	watchdogBackoffSteps = []time.Duration{
+		2 * time.Minute,
+		5 * time.Minute,
+		15 * time.Minute,
+		30 * time.Minute,
+	}
+)
 
 type streamWatchTracker struct {
 	producerID   int
@@ -44,40 +52,58 @@ type streamWatchTracker struct {
 	hadProgress  bool
 }
 
+type camWatchdogState struct {
+	softCooldownIdx int
+	lastSoftReset   time.Time
+	consecutiveSoft int
+}
+
 type runningCam struct {
 	server *VirtualCameraServer
 	target DiscoveryTarget
 }
 
-// Manager coordinates VirtualCameraServer instances, WS-Discovery, netmgr, and go2rtc stream sync.
+// Manager coordinates VirtualCameraServer instances, WS-Discovery, netmgr, keep-alive, and go2rtc stream sync.
 type Manager struct {
 	store     *store.Store
 	go2rtc    *go2rtc.Manager
 	netmgr    *netmgr.Manager
 	discovery *DiscoveryResponder
+	keepAlive *streamKeepAlive
 	logger    *slog.Logger
 
 	mu                  sync.Mutex
+	parentCtx           context.Context
 	running             map[string]runningCam
 	errors              map[string]string
 	streamWatch         map[string]streamWatchTracker
+	camWatchdog         map[string]*camWatchdogState
 	watchdogCooldownIdx int
 	lastWatchdogReload  time.Time
 	nowFunc             func() time.Time
 	reloadFn            func(ctx context.Context, st config.State) error
+	resetStreamFn       func(ctx context.Context, name, src string) error
 }
 
 // NewManager constructs an ONVIF Manager.
 func NewManager(st *store.Store, g2r *go2rtc.Manager, nm *netmgr.Manager, logger *slog.Logger) *Manager {
+	ka := newStreamKeepAlive(func() string {
+		if g2r == nil || g2r.Client() == nil {
+			return ""
+		}
+		return g2r.Client().BaseURL()
+	}, logger)
 	return &Manager{
 		store:       st,
 		go2rtc:      g2r,
 		netmgr:      nm,
 		discovery:   NewDiscoveryResponder(logger),
+		keepAlive:   ka,
 		logger:      logger,
 		running:     make(map[string]runningCam),
 		errors:      make(map[string]string),
 		streamWatch: make(map[string]streamWatchTracker),
+		camWatchdog: make(map[string]*camWatchdogState),
 		nowFunc:     time.Now,
 	}
 }
@@ -89,9 +115,60 @@ func (m *Manager) now() time.Time {
 	return time.Now()
 }
 
+// KeepAliveStatus returns the current keep-alive metrics for cameraID.
+func (m *Manager) KeepAliveStatus(cameraID string) KeepAliveStatus {
+	if m.keepAlive == nil {
+		return KeepAliveStatus{}
+	}
+	return m.keepAlive.Status(cameraID)
+}
+
+// ReconnectCamera resets a single camera's upstream stream when supported (without interrupting
+// other cameras), or falls back to a full go2rtc reload when fullReload is requested or required.
+func (m *Manager) ReconnectCamera(ctx context.Context, cam config.Camera, fullReload bool) (string, error) {
+	if !fullReload && !go2rtc.IsTrustedOnlySource(cam.MainStreamURL) {
+		targetName := cam.Slug + "_main"
+		if cam.CodecMode == config.CodecTranscodeH264 && !go2rtc.IsFFmpegNativeSource(cam.MainStreamURL) {
+			targetName = cam.Slug + "_main_raw"
+		}
+		var err error
+		if m.resetStreamFn != nil {
+			err = m.resetStreamFn(ctx, targetName, cam.MainStreamURL)
+		} else if m.go2rtc != nil {
+			err = m.go2rtc.Client().ResetStream(ctx, targetName, cam.MainStreamURL)
+		}
+		if err == nil {
+			m.mu.Lock()
+			delete(m.streamWatch, cam.ID+":raw")
+			delete(m.streamWatch, cam.ID+":main")
+			m.mu.Unlock()
+			return "stream_reset", nil
+		}
+		if m.logger != nil {
+			m.logger.Warn("surgical stream reset failed; falling back to go2rtc reload", "camera", cam.Name, "stream", targetName, "error", err)
+		}
+	}
+
+	st := m.store.Snapshot()
+	var err error
+	if m.reloadFn != nil {
+		err = m.reloadFn(ctx, st)
+	} else if m.go2rtc != nil {
+		err = m.go2rtc.Reload(ctx, st)
+	}
+	if err != nil {
+		return "", err
+	}
+	return "reloaded", nil
+}
+
 // Start launches WS-Discovery, polls active RTSP consumers for adoption detection,
 // and reconciles all enabled cameras.
 func (m *Manager) Start(ctx context.Context) error {
+	m.mu.Lock()
+	m.parentCtx = ctx
+	m.mu.Unlock()
+
 	go m.discovery.Start(ctx)
 	if err := m.Reconcile(ctx); err != nil {
 		return err
@@ -101,7 +178,7 @@ func (m *Manager) Start(ctx context.Context) error {
 }
 
 // Reconcile synchronizes running VirtualCameraServer instances, go2rtc streams,
-// and network endpoints with the current persistent state in Store.
+// keep-alive workers, and network endpoints with the current persistent state in Store.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	st := m.store.Snapshot()
 	_, cfgChanged, err := m.go2rtc.SyncConfig(st)
@@ -126,6 +203,18 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 	}
 
+	m.reconcileServers(ctx, st, reloaded)
+
+	m.mu.Lock()
+	kaCtx := m.parentCtx
+	m.mu.Unlock()
+	if kaCtx != nil && m.keepAlive != nil {
+		m.keepAlive.Sync(kaCtx, st.Cameras)
+	}
+	return nil
+}
+
+func (m *Manager) reconcileServers(ctx context.Context, st config.State, reloaded bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -219,7 +308,6 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	}
 
 	m.syncDiscoveryTargetsLocked(st.Settings)
-	return nil
 }
 
 func (m *Manager) syncDiscoveryTargetsLocked(settings config.Settings) {
@@ -284,10 +372,18 @@ func (m *Manager) pollActiveConsumers(ctx context.Context) {
 }
 
 type stalledStreamCandidate struct {
-	camera     config.Camera
-	streamName string
-	producer   go2rtc.StreamProducer
-	stalledFor time.Duration
+	camera      config.Camera
+	streamName  string
+	resetTarget string
+	stage       string
+	producer    go2rtc.StreamProducer
+	stalledFor  time.Duration
+}
+
+type softResetAction struct {
+	candidate    stalledStreamCandidate
+	nextCooldown time.Duration
+	attempt      int
 }
 
 func isMonitoredWebRTCFormat(formatName string) bool {
@@ -295,17 +391,57 @@ func isMonitoredWebRTCFormat(formatName string) bool {
 	return strings.HasPrefix(f, "webrtc") || strings.HasPrefix(f, "nest/")
 }
 
+func (m *Manager) updateStageTrackerLocked(key string, prod *go2rtc.StreamProducer, now time.Time) (progressed bool, stalledFor time.Duration) {
+	if prod == nil {
+		delete(m.streamWatch, key)
+		return false, 0
+	}
+	prev, exists := m.streamWatch[key]
+	if !exists || prev.producerID != prod.ID {
+		m.streamWatch[key] = streamWatchTracker{
+			producerID:   prod.ID,
+			lastBytes:    prod.BytesRecv,
+			lastProgress: now,
+			hadProgress:  prod.BytesRecv > 0,
+		}
+		return prod.BytesRecv > 0, 0
+	}
+	if prod.BytesRecv > prev.lastBytes {
+		m.streamWatch[key] = streamWatchTracker{
+			producerID:   prod.ID,
+			lastBytes:    prod.BytesRecv,
+			lastProgress: now,
+			hadProgress:  true,
+		}
+		return true, 0
+	}
+	sf := now.Sub(prev.lastProgress)
+	threshold := stallFrozenBytesThreshold
+	if prod.BytesRecv == 0 {
+		threshold = stallZeroBytesThreshold
+	}
+	if sf >= threshold {
+		return false, sf
+	}
+	return false, 0
+}
+
 func (m *Manager) checkStalledStreams(ctx context.Context, statusMap map[string]go2rtc.StreamStatus) {
 	cams := m.store.ListCameras()
 	now := m.now()
 
+	var softResets []softResetAction
 	var reloadCandidate *stalledStreamCandidate
 	var nextCooldown time.Duration
 	var reloadHook func(context.Context, config.State) error
+	var resetHook func(context.Context, string, string) error
 
 	m.mu.Lock()
 	if m.streamWatch == nil {
 		m.streamWatch = make(map[string]streamWatchTracker)
+	}
+	if m.camWatchdog == nil {
+		m.camWatchdog = make(map[string]*camWatchdogState)
 	}
 	activeCamIDs := make(map[string]struct{}, len(cams))
 
@@ -317,86 +453,177 @@ func (m *Manager) checkStalledStreams(ctx context.Context, statusMap map[string]
 
 		rawName := cam.Slug + "_main_raw"
 		mainName := cam.Slug + "_main"
-		monitoredName := mainName
-		stStat := statusMap[mainName]
+		subName := cam.Slug + "_sub"
+
+		mainStat := statusMap[mainName]
+		subStat := statusMap[subName]
 		rawStat, hasRaw := statusMap[rawName]
+
+		monitoredName := mainName
+		rawStageStat := mainStat
 		if hasRaw {
 			monitoredName = rawName
-			stStat = rawStat
+			rawStageStat = rawStat
 		}
 
-		consumerCount := len(statusMap[mainName].Consumers) + len(rawStat.Consumers)
+		downstreamConsumers := len(mainStat.Consumers) + len(subStat.Consumers)
+		consumerCount := downstreamConsumers + len(rawStat.Consumers)
+		if consumerCount == 0 {
+			delete(m.streamWatch, cam.ID+":raw")
+			delete(m.streamWatch, cam.ID+":main")
+			continue
+		}
 
+		// Stage 1: Monitor upstream WebRTC / Nest producer.
 		var webrtcProd *go2rtc.StreamProducer
-		for i := range stStat.Producers {
-			if isMonitoredWebRTCFormat(stStat.Producers[i].FormatName) {
-				webrtcProd = &stStat.Producers[i]
+		rawStage := "webrtc"
+		for i := range rawStageStat.Producers {
+			if isMonitoredWebRTCFormat(rawStageStat.Producers[i].FormatName) {
+				webrtcProd = &rawStageStat.Producers[i]
 				break
 			}
 		}
-
-		if consumerCount == 0 {
-			delete(m.streamWatch, cam.ID)
-			continue
+		if webrtcProd == nil && hasRaw && downstreamConsumers > 0 && len(rawStat.Consumers) == 0 {
+			orphaned := go2rtc.StreamProducer{
+				ID:         -1,
+				FormatName: "ffmpeg/orphaned",
+			}
+			webrtcProd = &orphaned
+			rawStage = "ffmpeg_orphaned"
 		}
-		if webrtcProd == nil {
-			if hasRaw && len(statusMap[mainName].Consumers) > 0 && len(rawStat.Consumers) == 0 {
-				orphaned := go2rtc.StreamProducer{
-					ID:         -1,
-					FormatName: "ffmpeg/orphaned",
+
+		rawProgressed, rawStalledFor := m.updateStageTrackerLocked(cam.ID+":raw", webrtcProd, now)
+
+		// Stage 2: Monitor downstream FFmpeg transcode producer on _main when two-stage pipeline is active.
+		var mainProd *go2rtc.StreamProducer
+		mainProgressed := false
+		var mainStalledFor time.Duration
+		if hasRaw && downstreamConsumers > 0 {
+			if len(mainStat.Producers) > 0 {
+				var totalBytes int64
+				for _, p := range mainStat.Producers {
+					totalBytes += p.BytesRecv
 				}
-				webrtcProd = &orphaned
+				mp := mainStat.Producers[0]
+				mp.BytesRecv = totalBytes
+				mainProd = &mp
 			} else {
-				delete(m.streamWatch, cam.ID)
-				continue
+				missing := go2rtc.StreamProducer{
+					ID:         -2,
+					FormatName: "ffmpeg/missing",
+				}
+				mainProd = &missing
 			}
+			mainProgressed, mainStalledFor = m.updateStageTrackerLocked(cam.ID+":main", mainProd, now)
+		} else {
+			delete(m.streamWatch, cam.ID+":main")
 		}
 
-		prev, exists := m.streamWatch[cam.ID]
-		if !exists || prev.producerID != webrtcProd.ID {
-			m.streamWatch[cam.ID] = streamWatchTracker{
-				producerID:   webrtcProd.ID,
-				lastBytes:    webrtcProd.BytesRecv,
-				lastProgress: now,
-				hadProgress:  webrtcProd.BytesRecv > 0,
-			}
-			if webrtcProd.BytesRecv > 0 {
-				m.watchdogCooldownIdx = 0
-			}
-			continue
-		}
-
-		if webrtcProd.BytesRecv > prev.lastBytes {
-			m.streamWatch[cam.ID] = streamWatchTracker{
-				producerID:   webrtcProd.ID,
-				lastBytes:    webrtcProd.BytesRecv,
-				lastProgress: now,
-				hadProgress:  true,
+		// Reset per-camera & global backoff when healthy media progress is observed.
+		if (rawProgressed && (mainProd == nil || mainProgressed)) || (webrtcProd == nil && mainProgressed) {
+			if cs, ok := m.camWatchdog[cam.ID]; ok {
+				cs.softCooldownIdx = 0
+				cs.consecutiveSoft = 0
 			}
 			m.watchdogCooldownIdx = 0
+		}
+
+		var stalled *stalledStreamCandidate
+		if rawStalledFor > 0 && webrtcProd != nil {
+			resetTarget := mainName
+			if hasRaw {
+				resetTarget = rawName
+			}
+			stalled = &stalledStreamCandidate{
+				camera:      cam,
+				streamName:  monitoredName,
+				resetTarget: resetTarget,
+				stage:       rawStage,
+				producer:    *webrtcProd,
+				stalledFor:  rawStalledFor,
+			}
+		}
+		if mainStalledFor > 0 && mainProd != nil && (stalled == nil || mainStalledFor > stalled.stalledFor) {
+			stalled = &stalledStreamCandidate{
+				camera:      cam,
+				streamName:  mainName,
+				resetTarget: rawName,
+				stage:       "ffmpeg",
+				producer:    *mainProd,
+				stalledFor:  mainStalledFor,
+			}
+		}
+		if stalled == nil {
 			continue
 		}
 
-		stalledFor := now.Sub(prev.lastProgress)
-		threshold := stallFrozenBytesThreshold
-		if webrtcProd.BytesRecv == 0 {
-			threshold = stallZeroBytesThreshold
+		cs := m.camWatchdog[cam.ID]
+		if cs == nil {
+			cs = &camWatchdogState{}
+			m.camWatchdog[cam.ID] = cs
 		}
-		if stalledFor >= threshold {
-			if reloadCandidate == nil || stalledFor > reloadCandidate.stalledFor {
-				reloadCandidate = &stalledStreamCandidate{
-					camera:     cam,
-					streamName: monitoredName,
-					producer:   *webrtcProd,
-					stalledFor: stalledFor,
+
+		canSoftReset := !go2rtc.IsTrustedOnlySource(cam.MainStreamURL) &&
+			(hasRaw || isMonitoredWebRTCFormat(stalled.producer.FormatName)) &&
+			stalled.stage != "ffmpeg_orphaned" &&
+			cs.consecutiveSoft < maxConsecutiveSoftResets &&
+			(m.resetStreamFn != nil || (m.go2rtc != nil && m.go2rtc.Client() != nil))
+
+		if canSoftReset {
+			canRunSoft := cs.lastSoftReset.IsZero()
+			if !canRunSoft {
+				activeIdx := cs.softCooldownIdx - 1
+				if activeIdx < 0 {
+					activeIdx = 0
+				}
+				if activeIdx >= len(softResetBackoffSteps) {
+					activeIdx = len(softResetBackoffSteps) - 1
+				}
+				if now.Sub(cs.lastSoftReset) >= softResetBackoffSteps[activeIdx] {
+					canRunSoft = true
 				}
 			}
+			if canRunSoft {
+				idx := cs.softCooldownIdx
+				if idx >= len(softResetBackoffSteps) {
+					idx = len(softResetBackoffSteps) - 1
+				}
+				softNext := softResetBackoffSteps[idx]
+				if cs.softCooldownIdx < len(softResetBackoffSteps) {
+					cs.softCooldownIdx++
+				}
+				cs.consecutiveSoft++
+				cs.lastSoftReset = now
+				delete(m.streamWatch, cam.ID+":raw")
+				delete(m.streamWatch, cam.ID+":main")
+				softResets = append(softResets, softResetAction{
+					candidate:    *stalled,
+					nextCooldown: softNext,
+					attempt:      cs.consecutiveSoft,
+				})
+			}
+			continue
+		}
+
+		// Tier 2 escalation candidate: full go2rtc reload when soft resets are exhausted or unsupported.
+		if reloadCandidate == nil || stalled.stalledFor > reloadCandidate.stalledFor {
+			cp := *stalled
+			reloadCandidate = &cp
 		}
 	}
 
-	for id := range m.streamWatch {
+	for key := range m.streamWatch {
+		camID := key
+		if idx := strings.IndexByte(key, ':'); idx >= 0 {
+			camID = key[:idx]
+		}
+		if _, ok := activeCamIDs[camID]; !ok {
+			delete(m.streamWatch, key)
+		}
+	}
+	for id := range m.camWatchdog {
 		if _, ok := activeCamIDs[id]; !ok {
-			delete(m.streamWatch, id)
+			delete(m.camWatchdog, id)
 		}
 	}
 
@@ -426,19 +653,52 @@ func (m *Manager) checkStalledStreams(ctx context.Context, statusMap map[string]
 			}
 			m.lastWatchdogReload = now
 			m.streamWatch = make(map[string]streamWatchTracker)
+			for _, cs := range m.camWatchdog {
+				cs.consecutiveSoft = 0
+				cs.softCooldownIdx = 0
+			}
 			reloadHook = m.reloadFn
 			shouldReload = true
 		}
 	}
+	resetHook = m.resetStreamFn
 	m.mu.Unlock()
+
+	for _, sr := range softResets {
+		c := sr.candidate
+		if m.logger != nil {
+			m.logger.Warn("stalled stream stage detected; performing surgical per-camera stream reset",
+				"camera", c.camera.Name,
+				"stage", c.stage,
+				"stream", c.streamName,
+				"reset_target", c.resetTarget,
+				"producer_id", c.producer.ID,
+				"format_name", c.producer.FormatName,
+				"bytes_recv", c.producer.BytesRecv,
+				"stall_seconds", int(c.stalledFor.Seconds()),
+				"soft_attempt", sr.attempt,
+				"next_cooldown_seconds", int(sr.nextCooldown.Seconds()),
+			)
+		}
+		var err error
+		if resetHook != nil {
+			err = resetHook(ctx, c.resetTarget, c.camera.MainStreamURL)
+		} else if m.go2rtc != nil {
+			err = m.go2rtc.Client().ResetStream(ctx, c.resetTarget, c.camera.MainStreamURL)
+		}
+		if err != nil && m.logger != nil {
+			m.logger.Warn("surgical stream reset failed", "camera", c.camera.Name, "reset_target", c.resetTarget, "error", err)
+		}
+	}
 
 	if !shouldReload || reloadCandidate == nil {
 		return
 	}
 
 	if m.logger != nil {
-		m.logger.Warn("stalled WebRTC stream producer detected; reloading go2rtc",
+		m.logger.Warn("stalled stream persisted; reloading go2rtc",
 			"camera", reloadCandidate.camera.Name,
+			"stage", reloadCandidate.stage,
 			"stream", reloadCandidate.streamName,
 			"producer_id", reloadCandidate.producer.ID,
 			"format_name", reloadCandidate.producer.FormatName,
@@ -499,8 +759,11 @@ func (m *Manager) handleCameraAdopted(cameraID, remoteIP string) {
 	)
 }
 
-// Stop shuts down all virtual camera servers and releases virtual network interfaces.
+// Stop shuts down all virtual camera servers, keep-alive workers, and releases virtual network interfaces.
 func (m *Manager) Stop() {
+	if m.keepAlive != nil {
+		m.keepAlive.StopAll()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, rc := range m.running {

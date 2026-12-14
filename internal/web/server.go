@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"github.com/onvif-bridge/onvif-bridge/internal/logging"
 	"github.com/onvif-bridge/onvif-bridge/internal/onvif"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
+	"github.com/onvif-bridge/onvif-bridge/internal/provider/nest"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/rtsp"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider/wyze"
 	"github.com/onvif-bridge/onvif-bridge/internal/store"
@@ -443,6 +445,43 @@ type kvsSignaler interface {
 	GetKVSSignaling(ctx context.Context, creds, tokens map[string]string, mac string) (*wyze.KVSSignalingResponse, bool, error)
 }
 
+type nestProber interface {
+	ProbeDevice(ctx context.Context, creds, tokens map[string]string, deviceID string) (*nest.ProbeResult, bool)
+}
+
+func (s *Server) findAccountForCamera(cam config.Camera, providerType string) (config.Account, bool) {
+	if cam.AccountID != "" {
+		if candidate, err := s.store.GetAccount(cam.AccountID); err == nil {
+			return candidate, true
+		}
+	}
+	for _, candidate := range s.store.ListAccounts() {
+		if candidate.Provider == providerType {
+			return candidate, true
+		}
+	}
+	return config.Account{}, false
+}
+
+func countExternalConsumers(consumers []go2rtc.StreamConsumer) int {
+	ext := 0
+	for _, cons := range consumers {
+		host := strings.TrimSpace(cons.RemoteAddr)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if host == "" || strings.EqualFold(host, "localhost") {
+			continue
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			continue
+		}
+		ext++
+	}
+	return ext
+}
+
 func normalizeMAC(s string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), ":", ""))
 }
@@ -612,6 +651,9 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := patch["enabled"].(bool); ok {
 			c.Enabled = v
+		}
+		if v, ok := patch["keep_alive"].(bool); ok {
+			c.KeepAlive = v
 		}
 		if v, ok := patch["discovery_hidden"].(bool); ok {
 			c.DiscoveryHidden = v
@@ -829,18 +871,21 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			return ""
 		}
 
+		var mainBytesRecv, rawBytesRecv int64
 		for _, p := range mainStat.Producers {
 			bytesRecv += p.BytesRecv
 			bytesSend += p.BytesSend
+			mainBytesRecv += p.BytesRecv
 		}
 		collectMedias(mainStat.Producers)
 
 		if rawStat, hasRaw := rawStreams[mainName+"_raw"]; hasRaw {
 			remoteAddr = firstNonEmptyRemote(rawStat.Producers)
+			for _, p := range rawStat.Producers {
+				rawBytesRecv += p.BytesRecv
+			}
 			if bytesRecv == 0 {
-				for _, p := range rawStat.Producers {
-					bytesRecv += p.BytesRecv
-				}
+				bytesRecv = rawBytesRecv
 			}
 			if bytesSend == 0 {
 				for _, p := range rawStat.Producers {
@@ -859,34 +904,44 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(c.SubStreamURL) != "" {
 			subMode = "native"
 		}
+		ka := s.onvifMgr.KeepAliveStatus(c.ID)
+		extMainConsumers := countExternalConsumers(mainStat.Consumers)
 		camsOut = append(camsOut, map[string]any{
-			"id":                   c.ID,
-			"slug":                 c.Slug,
-			"name":                 c.Name,
-			"provider":             c.Provider,
-			"model":                c.Model,
-			"codec_mode":           c.CodecMode,
-			"enabled":              c.Enabled,
-			"online":               c.Online,
-			"running":              rt.Running,
-			"error":                rt.Error,
-			"stream_backend":       c.Metadata["stream_backend"],
-			"main_stream_redacted": logging.RedactURL(c.MainStreamURL),
-			"sub_stream_redacted":  logging.RedactURL(c.SubStreamURL),
-			"sub_stream_mode":      subMode,
-			"onvif_url":            rt.ONVIFURL,
-			"rtsp_main_url":        rt.RTSPMainURL,
-			"rtsp_sub_url":         rt.RTSPSubURL,
-			"discovery_hidden":     c.DiscoveryHidden,
-			"adopted_by":           c.AdoptedBy,
-			"remote_addr":          remoteAddr,
-			"main_producers":       len(mainStat.Producers),
-			"main_consumers":       len(mainStat.Consumers),
-			"sub_consumers":        len(subStat.Consumers),
-			"bytes_recv":           bytesRecv,
-			"bytes_send":           bytesSend,
-			"active_medias":        medias,
-			"last_snapshot_error":  s.go2rtc.Client().LastSnapshotError(mainName),
+			"id":                      c.ID,
+			"slug":                    c.Slug,
+			"name":                    c.Name,
+			"provider":                c.Provider,
+			"model":                   c.Model,
+			"codec_mode":              c.CodecMode,
+			"enabled":                 c.Enabled,
+			"keep_alive_enabled":      c.KeepAlive,
+			"keep_alive_active":       ka.Active,
+			"keep_alive_bytes":        ka.BytesRead,
+			"keep_alive_reconnects":   ka.Reconnects,
+			"keep_alive_error":        ka.LastError,
+			"online":                  c.Online,
+			"running":                 rt.Running,
+			"error":                   rt.Error,
+			"stream_backend":          c.Metadata["stream_backend"],
+			"main_stream_redacted":    logging.RedactURL(c.MainStreamURL),
+			"sub_stream_redacted":     logging.RedactURL(c.SubStreamURL),
+			"sub_stream_mode":         subMode,
+			"onvif_url":               rt.ONVIFURL,
+			"rtsp_main_url":           rt.RTSPMainURL,
+			"rtsp_sub_url":            rt.RTSPSubURL,
+			"discovery_hidden":        c.DiscoveryHidden,
+			"adopted_by":              c.AdoptedBy,
+			"remote_addr":             remoteAddr,
+			"main_producers":          len(mainStat.Producers),
+			"main_consumers":          len(mainStat.Consumers),
+			"external_main_consumers": extMainConsumers,
+			"sub_consumers":           len(subStat.Consumers),
+			"bytes_recv":              bytesRecv,
+			"bytes_send":              bytesSend,
+			"raw_bytes_recv":          rawBytesRecv,
+			"main_bytes_recv":         mainBytesRecv,
+			"active_medias":           medias,
+			"last_snapshot_error":     s.go2rtc.Client().LastSnapshotError(mainName),
 		})
 	}
 
@@ -973,23 +1028,7 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 		}
 		out["wyze_mac"] = mac
 		sigStart := time.Now()
-		var acc config.Account
-		foundAcc := false
-		if cam.AccountID != "" {
-			if candidate, getErr := s.store.GetAccount(cam.AccountID); getErr == nil {
-				acc = candidate
-				foundAcc = true
-			}
-		}
-		if !foundAcc {
-			for _, candidate := range s.store.ListAccounts() {
-				if candidate.Provider == "wyze" {
-					acc = candidate
-					foundAcc = true
-					break
-				}
-			}
-		}
+		acc, foundAcc := s.findAccountForCamera(cam, "wyze")
 		if !foundAcc {
 			out["signaling_ok"] = false
 			out["signaling_error"] = "wyze account not found"
@@ -1019,6 +1058,52 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 				out["ice_servers"] = len(sig.Servers)
 			}
 		}
+	}
+
+	if cam.Provider == "nest" {
+		nestStart := time.Now()
+		acc, foundAcc := s.findAccountForCamera(cam, "nest")
+		if !foundAcc {
+			out["nest_probe"] = map[string]any{
+				"oauth_ok":    false,
+				"oauth_error": "google nest account not found",
+			}
+		} else if prov, perr := s.providers.Get("nest"); perr != nil {
+			out["nest_probe"] = map[string]any{
+				"oauth_ok":    false,
+				"oauth_error": perr.Error(),
+			}
+		} else if prober, ok := prov.(nestProber); !ok {
+			out["nest_probe"] = map[string]any{
+				"oauth_ok":    false,
+				"oauth_error": "nest provider does not support device probe",
+			}
+		} else {
+			nRes, updated := prober.ProbeDevice(probeCtx, acc.Credentials, acc.Tokens, cam.ProviderDeviceID)
+			if updated {
+				_, _ = s.store.UpsertAccount(acc)
+			}
+			out["nest_probe"] = map[string]any{
+				"oauth_ok":            nRes.OAuthOK,
+				"oauth_error":         nRes.OAuthError,
+				"oauth_hint":          nRes.OAuthHint,
+				"sdm_ok":              nRes.SDMOK,
+				"sdm_error":           nRes.SDMError,
+				"device_found":        nRes.DeviceFound,
+				"online":              nRes.Online,
+				"model":               nRes.Model,
+				"supported_protocols": nRes.SupportedProtocols,
+				"max_resolution":      nRes.MaxResolution,
+				"tokens_refreshed":    updated,
+				"probe_elapsed_ms":    time.Since(nestStart).Milliseconds(),
+			}
+		}
+	}
+
+	if cam.KeepAlive {
+		ka := s.onvifMgr.KeepAliveStatus(cam.ID)
+		ka.Enabled = true
+		out["keep_alive"] = ka
 	}
 
 	snapStart := time.Now()
@@ -1064,15 +1149,17 @@ func (s *Server) handleCameraReconnect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "camera not found")
 		return
 	}
+	fullReload := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("full")), "true")
 	if s.logger != nil {
-		s.logger.Info("manual stream reconnect requested", "camera", cam.Name, "slug", cam.Slug)
+		s.logger.Info("manual stream reconnect requested", "camera", cam.Name, "slug", cam.Slug, "full_reload", fullReload)
 	}
-	if err := s.go2rtc.Reload(r.Context(), s.store.Snapshot()); err != nil {
+	mode, err := s.onvifMgr.ReconnectCamera(r.Context(), cam, fullReload)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":    "reloaded",
+		"status":    mode,
 		"camera_id": cam.ID,
 		"slug":      cam.Slug,
 	})

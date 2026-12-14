@@ -197,6 +197,28 @@ func (c *Client) DeleteStream(ctx context.Context, name string) error {
 	return nil
 }
 
+// ResetStream surgically deletes and re-registers a single non-trusted stream in go2rtc
+// without restarting the go2rtc process or disrupting other cameras.
+func (c *Client) ResetStream(ctx context.Context, name, src string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	if err := c.DeleteStream(ctx, name); err != nil {
+		return err
+	}
+	if strings.TrimSpace(src) == "" {
+		return nil
+	}
+	return c.PutStream(ctx, name, src)
+}
+
+// IsTrustedOnlySource reports whether src uses a local trusted producer (exec:/ffmpeg:/expr:)
+// that go2rtc rejects via its REST API and therefore requires go2rtc.yaml reload.
+func IsTrustedOnlySource(src string) bool {
+	s := strings.TrimSpace(src)
+	return strings.HasPrefix(s, "exec:") || strings.HasPrefix(s, "ffmpeg:") || strings.HasPrefix(s, "expr:")
+}
+
 // IsFFmpegNativeSource reports whether rawURL uses a scheme that ffmpeg can open directly with -i.
 func IsFFmpegNativeSource(rawURL string) bool {
 	lower := strings.ToLower(strings.TrimSpace(rawURL))
@@ -296,17 +318,16 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		}
 		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH, "512k")
 	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
+		// Always chain derived _sub from _main so only one FFmpeg pipeline decodes raw WebRTC
+		// and viewing _sub keeps _main warm. Copy audio when _main already outputs UniFi-compatible audio.
 		subInputRef := cam.Slug + "_main"
-		if _, hasMainRaw := out[cam.Slug+"_main_raw"]; hasMainRaw {
-			subInputRef = cam.Slug + "_main_raw"
-		}
 		subTargetH := cam.SubHeight
 		if subTargetH <= 0 || subTargetH > 720 {
 			subTargetH = 360
 		}
 		audioCodec := ""
 		if cam.AudioEnabled {
-			if cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
+			if cam.CodecMode == config.CodecTranscodeH264 || cam.Provider == "wyze" {
 				audioCodec = "copy"
 			} else {
 				audioCodec = "aac/16000"

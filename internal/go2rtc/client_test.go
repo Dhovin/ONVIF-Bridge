@@ -123,8 +123,8 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
-		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main#width=-2#height=360#video=h264#bitrate=512k#audio=copy" {
+		t.Fatalf("expected derived low-res _sub chained from _main with audio=copy, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
 		t.Fatalf("expected Nest transcoded camera to require YAML reload")
@@ -220,9 +220,33 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if strings.Contains(yamlStr, "-use_wallclock_as_timestamps") {
 		t.Fatalf("expected go2rtc.yaml NOT to contain -use_wallclock_as_timestamps, got:\n%s", yamlStr)
 	}
-	for _, want := range []string{"+discardcorrupt+nobuffer", "-timeout 15000000", "aresample=async=1:first_pts=0", "-fps_mode vfr", "-g 30", "-bf 0", "-profile:v main", "sliced-threads=0:slices=1", "rc-lookahead=0", "repeat-headers=1", "level: info"} {
+	if strings.Contains(yamlStr, "first_pts=0") {
+		t.Fatalf("expected go2rtc.yaml NOT to contain first_pts=0, got:\n%s", yamlStr)
+	}
+	for _, want := range []string{
+		"+discardcorrupt+nobuffer",
+		"-probesize 1000000",
+		"-analyzeduration 2000000",
+		"-timeout 20000000",
+		"-c:a aac -ac 1 -b:a 64k",
+		"aresample=async=1000:min_hard_comp=0.100",
+		"-fps_mode vfr",
+		"-force_key_frames expr:gte(t,n_forced*2)",
+		"-g 30",
+		"-keyint_min 15",
+		"-bf 0",
+		"-profile:v main",
+		"sliced-threads=0:slices=1",
+		"rc-lookahead=0",
+		"repeat-headers=1",
+		"-bsf:v dump_extra",
+		"-avoid_negative_ts make_zero",
+		"-max_muxing_queue_size 1024",
+		"stun:stun.l.google.com:19302",
+		"level: info",
+	} {
 		if !strings.Contains(yamlStr, want) {
-			t.Fatalf("expected go2rtc.yaml ffmpeg/log config to contain %q, got:\n%s", want, yamlStr)
+			t.Fatalf("expected go2rtc.yaml ffmpeg/webrtc/log config to contain %q, got:\n%s", want, yamlStr)
 		}
 	}
 	if strings.Contains(yamlStr, "webrtc: trace") {
@@ -269,7 +293,19 @@ func TestHardwareAccelSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	b1, _ := os.ReadFile(cfg1)
-	for _, want := range []string{"h264_nvenc", "-tune:v ll", "-fps_mode vfr", "-bf 0", "aresample=async=1:first_pts=0"} {
+	for _, want := range []string{
+		"h264_nvenc",
+		"-tune:v ll",
+		"-rc:v cbr",
+		"-strict_gop 1",
+		"-aud 1",
+		"-bsf:v dump_extra",
+		"-force_key_frames expr:gte(t,n_forced*2)",
+		"-avoid_negative_ts make_zero",
+		"-fps_mode vfr",
+		"-bf 0",
+		"aresample=async=1000:min_hard_comp=0.100",
+	} {
 		if !strings.Contains(string(b1), want) {
 			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
 		}
@@ -318,5 +354,34 @@ func TestHardwareAccelSelection(t *testing.T) {
 	b4, _ := os.ReadFile(cfg4)
 	if !strings.Contains(string(b4), "h264_nvenc") {
 		t.Fatalf("expected forced nvenc to emit h264_nvenc, got:\n%s", string(b4))
+	}
+}
+
+func TestResetStreamSequence(t *testing.T) {
+	var ops []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/streams" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Method {
+		case http.MethodDelete:
+			ops = append(ops, "DELETE:"+r.URL.Query().Get("src"))
+		case http.MethodPut:
+			ops = append(ops, "PUT:"+r.URL.Query().Get("name")+"="+r.URL.Query().Get("src"))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	if err := c.ResetStream(context.Background(), "front_doorbell_main_raw", "nest:?device_id=db1"); err != nil {
+		t.Fatalf("ResetStream failed: %v", err)
+	}
+	if len(ops) != 2 || ops[0] != "DELETE:front_doorbell_main_raw" || ops[1] != "PUT:front_doorbell_main_raw=nest:?device_id=db1" {
+		t.Fatalf("unexpected ResetStream operations: %+v", ops)
+	}
+	if !IsTrustedOnlySource("ffmpeg:cam_main") || IsTrustedOnlySource("nest:?device_id=db1") {
+		t.Fatalf("unexpected IsTrustedOnlySource behavior")
 	}
 }

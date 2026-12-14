@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 )
@@ -154,6 +155,80 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 		})
 	}
 	return out, nil
+}
+
+// ProbeResult summarizes live OAuth and SDM device diagnostics for a Google Nest camera.
+type ProbeResult struct {
+	OAuthOK            bool     `json:"oauth_ok"`
+	OAuthError         string   `json:"oauth_error,omitempty"`
+	OAuthHint          string   `json:"oauth_hint,omitempty"`
+	SDMOK              bool     `json:"sdm_ok"`
+	SDMError           string   `json:"sdm_error,omitempty"`
+	DeviceFound        bool     `json:"device_found"`
+	Online             bool     `json:"online"`
+	Model              string   `json:"model,omitempty"`
+	SupportedProtocols []string `json:"supported_protocols,omitempty"`
+	MaxResolution      string   `json:"max_resolution,omitempty"`
+}
+
+// ProbeDevice refreshes the Google OAuth access token and checks live SDM device connectivity/capabilities.
+func (p *Provider) ProbeDevice(ctx context.Context, creds, tokens map[string]string, deviceID string) (*ProbeResult, bool) {
+	res := &ProbeResult{}
+	projectID := StripWhitespace(creds["project_id"])
+	clientID := StripWhitespace(creds["client_id"])
+	clientSecret := StripWhitespace(creds["client_secret"])
+	refreshTok := StripWhitespace(tokens["refresh_token"])
+	if refreshTok == "" {
+		refreshTok = StripWhitespace(creds["refresh_token"])
+	}
+	if projectID == "" || clientID == "" || clientSecret == "" || refreshTok == "" {
+		res.OAuthError = "google nest credentials incomplete (project_id, client_id, client_secret, and refresh_token required)"
+		return res, false
+	}
+
+	tokRes, err := p.client.RefreshAccessToken(ctx, clientID, clientSecret, refreshTok)
+	if err != nil {
+		res.OAuthError = err.Error()
+		if strings.Contains(strings.ToLower(err.Error()), "invalid_grant") {
+			res.OAuthHint = "Google revoked the refresh token. If your Google Cloud OAuth consent screen is in 'Testing' mode, refresh tokens expire every 7 days — publish the app to 'Production' in Google Cloud Console and reconnect the Nest account."
+		}
+		return res, false
+	}
+
+	res.OAuthOK = true
+	tokensUpdated := false
+	if tokens != nil {
+		if tokens["access_token"] != tokRes.AccessToken {
+			tokens["access_token"] = tokRes.AccessToken
+			tokensUpdated = true
+		}
+		if tokRes.RefreshToken != "" && tokens["refresh_token"] != tokRes.RefreshToken {
+			tokens["refresh_token"] = tokRes.RefreshToken
+			tokensUpdated = true
+		}
+	}
+
+	devices, err := p.client.ListCameras(ctx, tokRes.AccessToken, projectID)
+	if err != nil {
+		res.SDMError = err.Error()
+		return res, tokensUpdated
+	}
+	res.SDMOK = true
+
+	targetID := strings.TrimSpace(deviceID)
+	for _, d := range devices {
+		if strings.EqualFold(strings.TrimSpace(d.DeviceID), targetID) {
+			res.DeviceFound = true
+			res.Online = d.Online
+			res.Model = d.Model
+			res.SupportedProtocols = append([]string(nil), d.SupportedProtocols...)
+			if d.Width > 0 && d.Height > 0 {
+				res.MaxResolution = fmt.Sprintf("%dx%d", d.Width, d.Height)
+			}
+			break
+		}
+	}
+	return res, tokensUpdated
 }
 
 func buildNestStreamURL(clientID, clientSecret, projectID, refreshToken, deviceID, protocol string) string {

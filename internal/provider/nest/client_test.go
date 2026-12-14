@@ -251,3 +251,72 @@ func TestDiscoverTokenRefreshOn401(t *testing.T) {
 		t.Fatalf("unexpected cameras after refresh: %+v", cams)
 	}
 }
+
+func TestProbeDeviceSuccessAndInvalidGrantHint(t *testing.T) {
+	var failInvalidGrant atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/v4/token":
+			if failInvalidGrant.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":             "invalid_grant",
+					"error_description": "Token has been expired or revoked.",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "ya29.fresh",
+				"expires_in":   3600,
+				"token_type":   "Bearer",
+			})
+		case "/v1/enterprises/" + testProjectUUID + "/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []map[string]any{
+					{
+						"name": "enterprises/" + testProjectUUID + "/devices/AVPHwEuDoorbell1",
+						"type": "sdm.devices.types.DOORBELL",
+						"traits": map[string]any{
+							"sdm.devices.traits.Info": map[string]any{"customName": "Front Doorbell"},
+							"sdm.devices.traits.CameraLiveStream": map[string]any{
+								"maxVideoResolution": map[string]any{"width": 1600, "height": 1200},
+								"supportedProtocols": []string{"WEB_RTC"},
+							},
+							"sdm.devices.traits.Connectivity": map[string]any{"status": "ONLINE"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.OAuthTokenURL = srv.URL + "/oauth2/v4/token"
+	client.SDMBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	creds := map[string]string{
+		"project_id":    testProjectUUID,
+		"client_id":     "cid-1",
+		"client_secret": "csec-1",
+		"refresh_token": "1//perm-refresh",
+	}
+	tokens := map[string]string{
+		"access_token":  "ya29.old",
+		"refresh_token": "1//perm-refresh",
+	}
+
+	res, updated := prov.ProbeDevice(context.Background(), creds, tokens, "AVPHwEuDoorbell1")
+	if !updated || !res.OAuthOK || !res.SDMOK || !res.DeviceFound || !res.Online || res.MaxResolution != "1600x1200" {
+		t.Fatalf("unexpected healthy probe result (updated=%v): %+v", updated, res)
+	}
+
+	failInvalidGrant.Store(true)
+	resErr, updatedErr := prov.ProbeDevice(context.Background(), creds, tokens, "AVPHwEuDoorbell1")
+	if updatedErr || resErr.OAuthOK || !strings.Contains(resErr.OAuthError, "invalid_grant") || !strings.Contains(resErr.OAuthHint, "Testing") {
+		t.Fatalf("expected invalid_grant OAuthHint, got updated=%v res=%+v", updatedErr, resErr)
+	}
+}

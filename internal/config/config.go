@@ -102,6 +102,7 @@ type Camera struct {
 	AudioEnabled     bool              `json:"audio_enabled"`
 	CodecMode        string            `json:"codec_mode"`
 	Enabled          bool              `json:"enabled"`
+	KeepAlive        bool              `json:"keep_alive,omitempty"`
 	Online           bool              `json:"online"`
 	DiscoveryHidden  bool              `json:"discovery_hidden,omitempty"`
 	AdoptedBy        string            `json:"adopted_by,omitempty"`

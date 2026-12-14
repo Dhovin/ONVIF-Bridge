@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -727,14 +728,14 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		t.Fatalf("expected 0 reloads for idle WebRTC or non-WebRTC RTSP stream, got %d", reloads)
 	}
 
-	// 3. bytes_recv == 0 with active consumer triggers reload once >= 45s elapses.
+	// 3. bytes_recv == 0 with active consumer triggers reload once >= 30s elapses.
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
 			Consumers: activeCons,
 		},
 	})
-	current = current.Add(40 * time.Second)
+	current = current.Add(25 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
@@ -742,9 +743,9 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 0 {
-		t.Fatalf("expected 0 reloads at 40s (<45s threshold), got %d", reloads)
+		t.Fatalf("expected 0 reloads at 25s (<30s threshold), got %d", reloads)
 	}
-	current = current.Add(5 * time.Second) // 45s total
+	current = current.Add(5 * time.Second) // 30s total
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
@@ -752,7 +753,7 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 1 {
-		t.Fatalf("expected 1 reload at 45s zero-byte stall, got %d", reloads)
+		t.Fatalf("expected 1 reload at 30s zero-byte stall, got %d", reloads)
 	}
 
 	// 4. Exponential backoff: 2m cooldown after reload #1 suppresses re-trigger before 2m elapses.
@@ -822,8 +823,8 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		t.Fatalf("expected healthy progress to reset watchdogCooldownIdx to 0, got %d", mgr.watchdogCooldownIdx)
 	}
 
-	// Freeze non-zero bytes_recv: must NOT fire at 60s, MUST fire at 90s.
-	current = current.Add(60 * time.Second)
+	// Freeze non-zero bytes_recv: must NOT fire at 35s, MUST fire at 45s.
+	current = current.Add(35 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
@@ -831,9 +832,9 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 2 {
-		t.Fatalf("expected 0 reloads at 60s frozen non-zero bytes (<90s), got %d", reloads)
+		t.Fatalf("expected 0 reloads at 35s frozen non-zero bytes (<45s), got %d", reloads)
 	}
-	current = current.Add(30 * time.Second) // 90s frozen at 5000 bytes
+	current = current.Add(10 * time.Second) // 45s frozen at 5000 bytes
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
@@ -841,7 +842,7 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 3 {
-		t.Fatalf("expected reload #3 at 90s frozen non-zero bytes for camera %s, got %d", wyzeCam.ID, reloads)
+		t.Fatalf("expected reload #3 at 45s frozen non-zero bytes for camera %s, got %d", wyzeCam.ID, reloads)
 	}
 	if mgr.watchdogCooldownIdx != 1 {
 		t.Fatalf("expected backoff to restart from step 0 -> idx 1 after reset, got %d", mgr.watchdogCooldownIdx)
@@ -891,15 +892,261 @@ func TestWatchdogOrphanedTwoStagePipeline(t *testing.T) {
 	}
 
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
-	current = current.Add(40 * time.Second)
+	current = current.Add(25 * time.Second)
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
 	if reloads != 0 {
-		t.Fatalf("expected 0 reloads before 45s orphaned threshold, got %d", reloads)
+		t.Fatalf("expected 0 reloads before 30s orphaned threshold, got %d", reloads)
 	}
 
 	current = current.Add(5 * time.Second)
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
 	if reloads != 1 {
-		t.Fatalf("expected 1 reload after 45s orphaned _main_raw state, got %d", reloads)
+		t.Fatalf("expected 1 reload after 30s orphaned _main_raw state, got %d", reloads)
+	}
+}
+
+func TestWatchdogTier1SoftResetAndTier2Escalation(t *testing.T) {
+	st, err := store.New(t.TempDir(), config.BootstrapConfig{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.AddCamera(config.Camera{
+		Name:          "Front Doorbell",
+		Slug:          "front_doorbell",
+		Provider:      "nest",
+		MainStreamURL: "nest:?device_id=db1",
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(st, nil, nil, logger)
+	current := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return current }
+
+	var softTargets []string
+	reloads := 0
+	mgr.resetStreamFn = func(_ context.Context, name, _ string) error {
+		softTargets = append(softTargets, name)
+		return nil
+	}
+	mgr.reloadFn = func(_ context.Context, _ config.State) error {
+		reloads++
+		return nil
+	}
+
+	stalled := map[string]go2rtc.StreamStatus{
+		"front_doorbell_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 2, FormatName: "rtsp", BytesRecv: 5000}},
+			Consumers: []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "192.168.10.1:41000"}},
+		},
+		"front_doorbell_main_raw": {
+			Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "nest/webrtc", BytesRecv: 0}},
+			Consumers: []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "127.0.0.1:42000"}},
+		},
+	}
+
+	// Attempt 1: 30s stall triggers Tier 1 soft reset of _main_raw without killing go2rtc.
+	mgr.checkStalledStreams(context.Background(), stalled)
+	current = current.Add(30 * time.Second)
+	mgr.checkStalledStreams(context.Background(), stalled)
+	if len(softTargets) != 1 || softTargets[0] != "front_doorbell_main_raw" || reloads != 0 {
+		t.Fatalf("expected 1 soft reset on front_doorbell_main_raw and 0 reloads, got soft=%v reloads=%d", softTargets, reloads)
+	}
+
+	// Attempt 2: after 45s soft cooldown, second stall triggers soft reset #2.
+	stalled["front_doorbell_main_raw"].Producers[0].ID = 2
+	mgr.checkStalledStreams(context.Background(), stalled)
+	current = current.Add(45 * time.Second)
+	mgr.checkStalledStreams(context.Background(), stalled)
+	if len(softTargets) != 2 || reloads != 0 {
+		t.Fatalf("expected 2 soft resets and 0 reloads, got soft=%v reloads=%d", softTargets, reloads)
+	}
+
+	// Attempt 3: consecutiveSoft == 2 -> escalates to Tier 2 full reload.
+	stalled["front_doorbell_main_raw"].Producers[0].ID = 3
+	mgr.checkStalledStreams(context.Background(), stalled)
+	current = current.Add(30 * time.Second)
+	mgr.checkStalledStreams(context.Background(), stalled)
+	if len(softTargets) != 2 || reloads != 1 {
+		t.Fatalf("expected Tier 2 escalation to full reload on 3rd consecutive stall, got soft=%v reloads=%d", softTargets, reloads)
+	}
+}
+
+func TestWatchdogDownstreamFFmpegStall(t *testing.T) {
+	st, err := store.New(t.TempDir(), config.BootstrapConfig{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.AddCamera(config.Camera{
+		Name:          "Indoor Cam",
+		Slug:          "indoor_cam",
+		Provider:      "nest",
+		MainStreamURL: "nest:?device_id=cam1",
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(st, nil, nil, logger)
+	current := time.Date(2026, 12, 14, 12, 30, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return current }
+
+	var softTargets []string
+	mgr.resetStreamFn = func(_ context.Context, name, _ string) error {
+		softTargets = append(softTargets, name)
+		return nil
+	}
+
+	// Raw Nest WebRTC bytes keep advancing, but downstream FFmpeg on _main is frozen at 1024 bytes.
+	status := map[string]go2rtc.StreamStatus{
+		"indoor_cam_main": {
+			Producers: []go2rtc.StreamProducer{{ID: 20, FormatName: "rtsp", BytesRecv: 1024}},
+			Consumers: []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "192.168.10.1:41001"}},
+		},
+		"indoor_cam_main_raw": {
+			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "nest/webrtc", BytesRecv: 50000}},
+			Consumers: []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "127.0.0.1:42001"}},
+		},
+	}
+	mgr.checkStalledStreams(context.Background(), status)
+
+	current = current.Add(30 * time.Second)
+	status["indoor_cam_main_raw"].Producers[0].BytesRecv = 90000
+	mgr.checkStalledStreams(context.Background(), status)
+	if len(softTargets) != 0 {
+		t.Fatalf("expected no reset before 45s frozen FFmpeg threshold, got %v", softTargets)
+	}
+
+	current = current.Add(15 * time.Second) // 45s frozen on _main
+	status["indoor_cam_main_raw"].Producers[0].BytesRecv = 130000
+	mgr.checkStalledStreams(context.Background(), status)
+	if len(softTargets) != 1 || softTargets[0] != "indoor_cam_main_raw" {
+		t.Fatalf("expected surgical reset of indoor_cam_main_raw when downstream FFmpeg freezes, got %v", softTargets)
+	}
+}
+
+func TestWatchdogPerCameraIndependentCooldown(t *testing.T) {
+	st, err := store.New(t.TempDir(), config.BootstrapConfig{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.AddCamera(config.Camera{
+		Name: "Cam A", Slug: "cam_a", Provider: "nest", MainStreamURL: "nest:?device_id=a", CodecMode: config.CodecTranscodeH264, Enabled: true,
+	})
+	_, _ = st.AddCamera(config.Camera{
+		Name: "Cam B", Slug: "cam_b", Provider: "nest", MainStreamURL: "nest:?device_id=b", CodecMode: config.CodecTranscodeH264, Enabled: true,
+	})
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := NewManager(st, nil, nil, logger)
+	current := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+	mgr.nowFunc = func() time.Time { return current }
+
+	var resets []string
+	mgr.resetStreamFn = func(_ context.Context, name, _ string) error {
+		resets = append(resets, name)
+		return nil
+	}
+
+	cons := []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "192.168.10.1:41000"}}
+	rawCons := []go2rtc.StreamConsumer{{FormatName: "rtsp", RemoteAddr: "127.0.0.1:42000"}}
+
+	// Cam A stalls first; Cam B is healthy initially.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"cam_a_main":     {Producers: []go2rtc.StreamProducer{{ID: 2, BytesRecv: 500}}, Consumers: cons},
+		"cam_a_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
+		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 1000}}, Consumers: cons},
+		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 3, FormatName: "nest/webrtc", BytesRecv: 1000}}, Consumers: rawCons},
+	})
+	current = current.Add(30 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"cam_a_main":     {Producers: []go2rtc.StreamProducer{{ID: 2, BytesRecv: 500}}, Consumers: cons},
+		"cam_a_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
+		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 2000}}, Consumers: cons},
+		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 3, FormatName: "nest/webrtc", BytesRecv: 2000}}, Consumers: rawCons},
+	})
+	if len(resets) != 1 || resets[0] != "cam_a_main_raw" {
+		t.Fatalf("expected only cam_a_main_raw reset, got %v", resets)
+	}
+
+	// 10s later Cam B stalls for 30s (within Cam A's 45s cooldown) -> Cam B must still recover independently.
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 2000}}, Consumers: cons},
+		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 5, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
+	})
+	current = current.Add(30 * time.Second)
+	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
+		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 2000}}, Consumers: cons},
+		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 5, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
+	})
+	if len(resets) != 2 || resets[1] != "cam_b_main_raw" {
+		t.Fatalf("expected independent cam_b_main_raw reset, got %v", resets)
+	}
+}
+
+func TestStreamKeepAliveLifecycle(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/stream.mp4" || r.URL.Query().Get("src") != "doorbell_main" {
+			http.NotFound(w, r)
+			return
+		}
+		n := hits.Add(1)
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 512))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if n == 1 {
+			// Force first connection to drop cleanly so reconnect counter increments.
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ka := newStreamKeepAlive(func() string { return srv.URL }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ka.staggerStep = 5 * time.Millisecond
+	ka.initialBackoff = 20 * time.Millisecond
+	ka.maxBackoff = 50 * time.Millisecond
+	ka.readTimeout = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cams := []config.Camera{
+		{ID: "cam-1", Name: "Doorbell", Slug: "doorbell", Enabled: true, KeepAlive: true},
+		{ID: "cam-2", Name: "Disabled KA", Slug: "other", Enabled: true, KeepAlive: false},
+	}
+	ka.Sync(ctx, cams)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := ka.Status("cam-1")
+		if st.Active && st.BytesRead >= 1024 && st.Reconnects >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	st1 := ka.Status("cam-1")
+	if !st1.Enabled || !st1.Active || st1.BytesRead < 1024 || st1.Reconnects < 1 {
+		t.Fatalf("unexpected keep-alive status for cam-1: %+v", st1)
+	}
+	if st2 := ka.Status("cam-2"); st2.Enabled || st2.Active {
+		t.Fatalf("expected cam-2 without KeepAlive to remain inactive, got %+v", st2)
+	}
+
+	ka.StopAll()
+	if after := ka.Status("cam-1"); after.Enabled || after.Active {
+		t.Fatalf("expected cam-1 worker removed after StopAll, got %+v", after)
 	}
 }

@@ -133,23 +133,38 @@ func migrateLegacyWyzeCameras(st *store.Store, webPort int, logger *slog.Logger)
 
 func migrateNestCameras(st *store.Store, logger *slog.Logger) {
 	for _, cam := range st.ListCameras() {
-		if cam.Provider != "nest" || cam.CodecMode != config.CodecPassthrough {
+		if cam.Provider != "nest" {
 			continue
 		}
-		if cam.Metadata != nil && cam.Metadata["nest_transcode_migrated"] == "true" {
+		needsTranscode := cam.CodecMode == config.CodecPassthrough &&
+			(cam.Metadata == nil || cam.Metadata["nest_transcode_migrated"] != "true")
+		needsKeepAlive := !cam.KeepAlive &&
+			(cam.Metadata == nil || cam.Metadata["nest_keepalive_migrated"] != "true")
+		if !needsTranscode && !needsKeepAlive {
 			continue
 		}
 		if _, err := st.UpdateCamera(cam.ID, func(c *config.Camera) error {
-			c.CodecMode = config.CodecTranscodeH264
 			if c.Metadata == nil {
 				c.Metadata = make(map[string]string)
 			}
-			c.Metadata["nest_transcode_migrated"] = "true"
+			if needsTranscode {
+				c.CodecMode = config.CodecTranscodeH264
+				c.Metadata["nest_transcode_migrated"] = "true"
+			}
+			if needsKeepAlive {
+				c.KeepAlive = true
+				c.Metadata["nest_keepalive_migrated"] = "true"
+			}
 			return nil
 		}); err != nil {
-			logger.Warn("failed to migrate Google Nest camera to transcoding", "camera", cam.Name, "error", err)
+			logger.Warn("failed to migrate Google Nest camera settings", "camera", cam.Name, "error", err)
 			continue
 		}
-		logger.Info("migrated Google Nest camera to H.264/AAC transcoding", "camera", cam.Name, "model", cam.Model)
+		logger.Info("migrated Google Nest camera settings",
+			"camera", cam.Name,
+			"model", cam.Model,
+			"transcode_migrated", needsTranscode,
+			"keepalive_migrated", needsKeepAlive,
+		)
 	}
 }
