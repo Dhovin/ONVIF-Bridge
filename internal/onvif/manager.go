@@ -26,8 +26,8 @@ type CameraRuntime struct {
 }
 
 const (
-	stallZeroBytesThreshold   = 30 * time.Second
-	stallFrozenBytesThreshold = 45 * time.Second
+	stallZeroBytesThreshold   = 45 * time.Second
+	stallFrozenBytesThreshold = 60 * time.Second
 	maxConsecutiveSoftResets  = 2
 )
 

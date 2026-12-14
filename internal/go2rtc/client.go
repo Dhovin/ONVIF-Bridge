@@ -318,16 +318,17 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 		}
 		addStream(cam.Slug+"_sub", cam.SubStreamURL, subTargetH, "512k")
 	} else if strings.TrimSpace(cam.MainStreamURL) != "" {
-		// Always chain derived _sub from _main so only one FFmpeg pipeline decodes raw WebRTC
-		// and viewing _sub keeps _main warm. Copy audio when _main already outputs UniFi-compatible audio.
 		subInputRef := cam.Slug + "_main"
+		if _, hasMainRaw := out[cam.Slug+"_main_raw"]; hasMainRaw {
+			subInputRef = cam.Slug + "_main_raw"
+		}
 		subTargetH := cam.SubHeight
 		if subTargetH <= 0 || subTargetH > 720 {
 			subTargetH = 360
 		}
 		audioCodec := ""
 		if cam.AudioEnabled {
-			if cam.CodecMode == config.CodecTranscodeH264 || cam.Provider == "wyze" {
+			if cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
 				audioCodec = "copy"
 			} else {
 				audioCodec = "aac/16000"

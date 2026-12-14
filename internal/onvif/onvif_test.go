@@ -728,14 +728,14 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		t.Fatalf("expected 0 reloads for idle WebRTC or non-WebRTC RTSP stream, got %d", reloads)
 	}
 
-	// 3. bytes_recv == 0 with active consumer triggers reload once >= 30s elapses.
+	// 3. bytes_recv == 0 with active consumer triggers reload once >= 45s elapses.
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
 			Consumers: activeCons,
 		},
 	})
-	current = current.Add(25 * time.Second)
+	current = current.Add(40 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
@@ -743,9 +743,9 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 0 {
-		t.Fatalf("expected 0 reloads at 25s (<30s threshold), got %d", reloads)
+		t.Fatalf("expected 0 reloads at 40s (<45s threshold), got %d", reloads)
 	}
-	current = current.Add(5 * time.Second) // 30s total
+	current = current.Add(5 * time.Second) // 45s total
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 10, FormatName: "webrtc/wyze", BytesRecv: 0}},
@@ -753,7 +753,7 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 1 {
-		t.Fatalf("expected 1 reload at 30s zero-byte stall, got %d", reloads)
+		t.Fatalf("expected 1 reload at 45s zero-byte stall, got %d", reloads)
 	}
 
 	// 4. Exponential backoff: 2m cooldown after reload #1 suppresses re-trigger before 2m elapses.
@@ -823,8 +823,8 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		t.Fatalf("expected healthy progress to reset watchdogCooldownIdx to 0, got %d", mgr.watchdogCooldownIdx)
 	}
 
-	// Freeze non-zero bytes_recv: must NOT fire at 35s, MUST fire at 45s.
-	current = current.Add(35 * time.Second)
+	// Freeze non-zero bytes_recv: must NOT fire at 45s, MUST fire at 60s.
+	current = current.Add(45 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
@@ -832,9 +832,9 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 2 {
-		t.Fatalf("expected 0 reloads at 35s frozen non-zero bytes (<45s), got %d", reloads)
+		t.Fatalf("expected 0 reloads at 45s frozen non-zero bytes (<60s), got %d", reloads)
 	}
-	current = current.Add(10 * time.Second) // 45s frozen at 5000 bytes
+	current = current.Add(15 * time.Second) // 60s frozen at 5000 bytes
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"back_yard_cam_main": {
 			Producers: []go2rtc.StreamProducer{{ID: 13, FormatName: "webrtc/wyze", BytesRecv: 5000}},
@@ -842,7 +842,7 @@ func TestStalledWebRTCWatchdog(t *testing.T) {
 		},
 	})
 	if reloads != 3 {
-		t.Fatalf("expected reload #3 at 45s frozen non-zero bytes for camera %s, got %d", wyzeCam.ID, reloads)
+		t.Fatalf("expected reload #3 at 60s frozen non-zero bytes for camera %s, got %d", wyzeCam.ID, reloads)
 	}
 	if mgr.watchdogCooldownIdx != 1 {
 		t.Fatalf("expected backoff to restart from step 0 -> idx 1 after reset, got %d", mgr.watchdogCooldownIdx)
@@ -892,16 +892,16 @@ func TestWatchdogOrphanedTwoStagePipeline(t *testing.T) {
 	}
 
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
-	current = current.Add(25 * time.Second)
+	current = current.Add(40 * time.Second)
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
 	if reloads != 0 {
-		t.Fatalf("expected 0 reloads before 30s orphaned threshold, got %d", reloads)
+		t.Fatalf("expected 0 reloads before 45s orphaned threshold, got %d", reloads)
 	}
 
 	current = current.Add(5 * time.Second)
 	mgr.checkStalledStreams(context.Background(), orphanedStatus)
 	if reloads != 1 {
-		t.Fatalf("expected 1 reload after 30s orphaned _main_raw state, got %d", reloads)
+		t.Fatalf("expected 1 reload after 45s orphaned _main_raw state, got %d", reloads)
 	}
 }
 
@@ -949,9 +949,9 @@ func TestWatchdogTier1SoftResetAndTier2Escalation(t *testing.T) {
 		},
 	}
 
-	// Attempt 1: 30s stall triggers Tier 1 soft reset of _main_raw without killing go2rtc.
+	// Attempt 1: 45s stall triggers Tier 1 soft reset of _main_raw without killing go2rtc.
 	mgr.checkStalledStreams(context.Background(), stalled)
-	current = current.Add(30 * time.Second)
+	current = current.Add(45 * time.Second)
 	mgr.checkStalledStreams(context.Background(), stalled)
 	if len(softTargets) != 1 || softTargets[0] != "front_doorbell_main_raw" || reloads != 0 {
 		t.Fatalf("expected 1 soft reset on front_doorbell_main_raw and 0 reloads, got soft=%v reloads=%d", softTargets, reloads)
@@ -969,7 +969,7 @@ func TestWatchdogTier1SoftResetAndTier2Escalation(t *testing.T) {
 	// Attempt 3: consecutiveSoft == 2 -> escalates to Tier 2 full reload.
 	stalled["front_doorbell_main_raw"].Producers[0].ID = 3
 	mgr.checkStalledStreams(context.Background(), stalled)
-	current = current.Add(30 * time.Second)
+	current = current.Add(45 * time.Second)
 	mgr.checkStalledStreams(context.Background(), stalled)
 	if len(softTargets) != 2 || reloads != 1 {
 		t.Fatalf("expected Tier 2 escalation to full reload on 3rd consecutive stall, got soft=%v reloads=%d", softTargets, reloads)
@@ -1017,14 +1017,14 @@ func TestWatchdogDownstreamFFmpegStall(t *testing.T) {
 	}
 	mgr.checkStalledStreams(context.Background(), status)
 
-	current = current.Add(30 * time.Second)
+	current = current.Add(45 * time.Second)
 	status["indoor_cam_main_raw"].Producers[0].BytesRecv = 90000
 	mgr.checkStalledStreams(context.Background(), status)
 	if len(softTargets) != 0 {
-		t.Fatalf("expected no reset before 45s frozen FFmpeg threshold, got %v", softTargets)
+		t.Fatalf("expected no reset before 60s frozen FFmpeg threshold, got %v", softTargets)
 	}
 
-	current = current.Add(15 * time.Second) // 45s frozen on _main
+	current = current.Add(15 * time.Second) // 60s frozen on _main
 	status["indoor_cam_main_raw"].Producers[0].BytesRecv = 130000
 	mgr.checkStalledStreams(context.Background(), status)
 	if len(softTargets) != 1 || softTargets[0] != "indoor_cam_main_raw" {
@@ -1065,7 +1065,7 @@ func TestWatchdogPerCameraIndependentCooldown(t *testing.T) {
 		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 1000}}, Consumers: cons},
 		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 3, FormatName: "nest/webrtc", BytesRecv: 1000}}, Consumers: rawCons},
 	})
-	current = current.Add(30 * time.Second)
+	current = current.Add(45 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"cam_a_main":     {Producers: []go2rtc.StreamProducer{{ID: 2, BytesRecv: 500}}, Consumers: cons},
 		"cam_a_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 1, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
@@ -1076,12 +1076,12 @@ func TestWatchdogPerCameraIndependentCooldown(t *testing.T) {
 		t.Fatalf("expected only cam_a_main_raw reset, got %v", resets)
 	}
 
-	// 10s later Cam B stalls for 30s (within Cam A's 45s cooldown) -> Cam B must still recover independently.
+	// 10s later Cam B stalls for 45s (within Cam A's cooldown) -> Cam B must still recover independently.
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 2000}}, Consumers: cons},
 		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 5, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},
 	})
-	current = current.Add(30 * time.Second)
+	current = current.Add(45 * time.Second)
 	mgr.checkStalledStreams(context.Background(), map[string]go2rtc.StreamStatus{
 		"cam_b_main":     {Producers: []go2rtc.StreamProducer{{ID: 4, BytesRecv: 2000}}, Consumers: cons},
 		"cam_b_main_raw": {Producers: []go2rtc.StreamProducer{{ID: 5, FormatName: "nest/webrtc", BytesRecv: 0}}, Consumers: rawCons},

@@ -123,8 +123,8 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main#width=-2#height=360#video=h264#bitrate=512k#audio=copy" {
-		t.Fatalf("expected derived low-res _sub chained from _main with audio=copy, got %+v", nestStreams)
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
+		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
 		t.Fatalf("expected Nest transcoded camera to require YAML reload")
@@ -214,20 +214,14 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
 	}
 	yamlStr := string(raw)
-	if strings.Contains(yamlStr, "-tune:v zerolatency") {
-		t.Fatalf("expected go2rtc.yaml NOT to contain -tune:v zerolatency, got:\n%s", yamlStr)
-	}
-	if strings.Contains(yamlStr, "-use_wallclock_as_timestamps") {
-		t.Fatalf("expected go2rtc.yaml NOT to contain -use_wallclock_as_timestamps, got:\n%s", yamlStr)
-	}
-	if strings.Contains(yamlStr, "first_pts=0") {
-		t.Fatalf("expected go2rtc.yaml NOT to contain first_pts=0, got:\n%s", yamlStr)
+	for _, forbidden := range []string{"-tune:v zerolatency", "-use_wallclock_as_timestamps", "first_pts=0", "-probesize", "-analyzeduration", "-bsf:v dump_extra", "-avoid_negative_ts", "-aud 1", "ice_servers"} {
+		if strings.Contains(yamlStr, forbidden) {
+			t.Fatalf("expected go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, yamlStr)
+		}
 	}
 	for _, want := range []string{
 		"+discardcorrupt+nobuffer",
-		"-probesize 1000000",
-		"-analyzeduration 2000000",
-		"-timeout 20000000",
+		"-timeout 15000000",
 		"-c:a aac -ac 1 -b:a 64k",
 		"aresample=async=1000:min_hard_comp=0.100",
 		"-fps_mode vfr",
@@ -239,14 +233,10 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		"sliced-threads=0:slices=1",
 		"rc-lookahead=0",
 		"repeat-headers=1",
-		"-bsf:v dump_extra",
-		"-avoid_negative_ts make_zero",
-		"-max_muxing_queue_size 1024",
-		"stun:stun.l.google.com:19302",
 		"level: info",
 	} {
 		if !strings.Contains(yamlStr, want) {
-			t.Fatalf("expected go2rtc.yaml ffmpeg/webrtc/log config to contain %q, got:\n%s", want, yamlStr)
+			t.Fatalf("expected go2rtc.yaml ffmpeg/log config to contain %q, got:\n%s", want, yamlStr)
 		}
 	}
 	if strings.Contains(yamlStr, "webrtc: trace") {
@@ -298,16 +288,18 @@ func TestHardwareAccelSelection(t *testing.T) {
 		"-tune:v ll",
 		"-rc:v cbr",
 		"-strict_gop 1",
-		"-aud 1",
-		"-bsf:v dump_extra",
 		"-force_key_frames expr:gte(t,n_forced*2)",
-		"-avoid_negative_ts make_zero",
 		"-fps_mode vfr",
 		"-bf 0",
 		"aresample=async=1000:min_hard_comp=0.100",
 	} {
 		if !strings.Contains(string(b1), want) {
 			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
+		}
+	}
+	for _, forbidden := range []string{"-aud 1", "-bsf:v dump_extra", "-avoid_negative_ts"} {
+		if strings.Contains(string(b1), forbidden) {
+			t.Fatalf("expected nvenc go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, string(b1))
 		}
 	}
 

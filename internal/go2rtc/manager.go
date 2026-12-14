@@ -24,14 +24,6 @@ type wyzeAccountConfig struct {
 	Password string `yaml:"password"`
 }
 
-type webrtcICEServer struct {
-	URLs []string `yaml:"urls"`
-}
-
-type webrtcConfig struct {
-	ICEServers []webrtcICEServer `yaml:"ice_servers,omitempty"`
-}
-
 type go2rtcConfig struct {
 	API struct {
 		Listen string `yaml:"listen"`
@@ -39,7 +31,6 @@ type go2rtcConfig struct {
 	RTSP struct {
 		Listen string `yaml:"listen"`
 	} `yaml:"rtsp"`
-	WebRTC  *webrtcConfig                `yaml:"webrtc,omitempty"`
 	Log     map[string]string            `yaml:"log"`
 	FFmpeg  map[string]string            `yaml:"ffmpeg,omitempty"`
 	Wyze    map[string]wyzeAccountConfig `yaml:"wyze,omitempty"`
@@ -103,7 +94,6 @@ func runNVENCSmokeTest(ctx context.Context) (bool, string) {
 		"-no-scenecut", "1",
 		"-forced-idr", "1",
 		"-strict_gop", "1",
-		"-aud", "1",
 		"-zerolatency", "1",
 		"-b:v", "1000k",
 		"-maxrate", "1000k",
@@ -181,11 +171,6 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	var cfg go2rtcConfig
 	cfg.API.Listen = fmt.Sprintf("127.0.0.1:%d", m.boot.Go2RTCAPIPort)
 	cfg.RTSP.Listen = fmt.Sprintf(":%d", st.Settings.Go2RTCRTSPPort)
-	cfg.WebRTC = &webrtcConfig{
-		ICEServers: []webrtcICEServer{
-			{URLs: []string{"stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"}},
-		},
-	}
 	cfg.Log = map[string]string{
 		"format": "text",
 		"level":  "info",
@@ -195,12 +180,12 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 		cfg.Log["webrtc"] = "trace"
 	}
 	hw := m.HardwareStatus(st.Settings.HWAccel)
-	h264Args := "-c:v libx264 -g 30 -keyint_min 15 -sc_threshold 0 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1 -bsf:v dump_extra -avoid_negative_ts make_zero -max_muxing_queue_size 1024"
+	h264Args := "-c:v libx264 -g 30 -keyint_min 15 -sc_threshold 0 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"
 	if hw.Active == config.HWAccelNVENC {
-		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v cbr -no-scenecut 1 -forced-idr 1 -strict_gop 1 -aud 1 -zerolatency 1 -pix_fmt:v yuv420p -bsf:v dump_extra -avoid_negative_ts make_zero -max_muxing_queue_size 1024"
+		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v cbr -no-scenecut 1 -forced-idr 1 -strict_gop 1 -zerolatency 1 -pix_fmt:v yuv420p"
 	}
 	cfg.FFmpeg = map[string]string{
-		"rtsp": "-fflags +discardcorrupt+nobuffer -flags low_delay -probesize 1000000 -analyzeduration 2000000 -timeout 20000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
+		"rtsp": "-fflags +discardcorrupt+nobuffer -flags low_delay -timeout 15000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
 		"h264": h264Args,
 		"aac":  "-c:a aac -ac 1 -b:a 64k -af aresample=async=1000:min_hard_comp=0.100",
 	}

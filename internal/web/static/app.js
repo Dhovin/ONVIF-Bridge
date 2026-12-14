@@ -131,8 +131,12 @@ function renderCameras(cams) {
 
   grid.querySelectorAll("[data-copy]").forEach((b) => {
     b.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(b.dataset.copy);
-      toast("Copied: " + b.dataset.copy);
+      try {
+        await copyText(b.dataset.copy);
+        toast("Copied: " + b.dataset.copy);
+      } catch (err) {
+        toast("Copy failed: " + err.message, true);
+      }
     });
   });
 
@@ -728,6 +732,28 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 }
 
+async function copyText(text) {
+  const val = String(text ?? "");
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(val);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = val;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, val.length);
+  const ok = document.execCommand("copy");
+  document.body.removeChild(ta);
+  if (!ok) {
+    throw new Error("clipboard copy blocked by browser");
+  }
+}
+
 // Diagnostics & Debug Mode
 async function loadDiagnostics() {
   const feedsEl = $("diagFeeds");
@@ -860,15 +886,19 @@ $("diagDebugToggle").addEventListener("change", async () => {
 $("btnCopyDiag").addEventListener("click", async () => {
   try {
     const data = diagCache || await api("/api/diagnostics?lines=200");
-    await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+    await copyText(JSON.stringify(data, null, 2));
     toast("Copied redacted diagnostics JSON");
   } catch (err) {
     toast("Copy failed: " + err.message, true);
   }
 });
 $("btnCopyLogs").addEventListener("click", async () => {
-  await navigator.clipboard.writeText($("diagLogs").textContent || "");
-  toast("Copied recent logs");
+  try {
+    await copyText($("diagLogs").textContent || "");
+    toast("Copied recent logs");
+  } catch (err) {
+    toast("Copy failed: " + err.message, true);
+  }
 });
 $("diagAutoRefresh").addEventListener("change", () => {
   if (diagTimer) {
