@@ -203,12 +203,16 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 		return BuildGetSystemDateAndTimeResponse(s.now()), http.StatusOK, true
 	case "GetCapabilities":
 		return BuildGetCapabilitiesResponse(s.baseURL()), http.StatusOK, true
+	case "GetWsdlUrl":
+		return BuildGetWsdlUrlResponse(s.baseURL()), http.StatusOK, true
 	case "GetServices":
 		return BuildGetServicesResponse(s.baseURL()), http.StatusOK, true
 	case "GetDeviceInformation":
 		return BuildGetDeviceInformationResponse(cam), http.StatusOK, true
 	case "GetNetworkInterfaces":
 		return BuildGetNetworkInterfacesResponse(s.Endpoint), http.StatusOK, true
+	case "GetNetworkDefaultGateway":
+		return BuildGetNetworkDefaultGatewayResponse(), http.StatusOK, true
 	case "GetScopes":
 		return BuildGetScopesResponse(cam, s.Endpoint), http.StatusOK, true
 	case "GetHostname":
@@ -231,8 +235,32 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 		return BuildGetVideoSourcesResponse(cam), http.StatusOK, true
 	case "GetVideoSourceConfigurations":
 		return BuildGetVideoSourceConfigurationsResponse(cam), http.StatusOK, true
+	case "GetVideoSourceConfiguration":
+		token := params["ConfigurationToken"]
+		if xmlOut, found := BuildGetVideoSourceConfigurationResponse(cam, token); found {
+			return xmlOut, http.StatusOK, true
+		}
+		return BuildSOAPFault("ter:NoConfig", "unknown video source configuration token: "+token), http.StatusBadRequest, true
+	case "GetCompatibleVideoSourceConfigurations":
+		return BuildGetCompatibleVideoSourceConfigurationsResponse(cam), http.StatusOK, true
+	case "GetVideoSourceConfigurationOptions":
+		return BuildGetVideoSourceConfigurationOptionsResponse(cam), http.StatusOK, true
+	case "SetVideoSourceConfiguration":
+		return BuildSetVideoSourceConfigurationResponse(), http.StatusOK, true
 	case "GetVideoEncoderConfigurations":
 		return BuildGetVideoEncoderConfigurationsResponse(cam), http.StatusOK, true
+	case "GetVideoEncoderConfiguration":
+		token := params["ConfigurationToken"]
+		if xmlOut, found := BuildGetVideoEncoderConfigurationResponse(cam, token); found {
+			return xmlOut, http.StatusOK, true
+		}
+		return BuildSOAPFault("ter:NoConfig", "unknown video encoder configuration token: "+token), http.StatusBadRequest, true
+	case "GetCompatibleVideoEncoderConfigurations":
+		return BuildGetCompatibleVideoEncoderConfigurationsResponse(cam), http.StatusOK, true
+	case "GetGuaranteedNumberOfVideoEncoderInstances":
+		return BuildGetGuaranteedNumberOfVideoEncoderInstancesResponse(cam), http.StatusOK, true
+	case "SetVideoEncoderConfiguration":
+		return BuildSetVideoEncoderConfigurationResponse(), http.StatusOK, true
 	case "GetVideoEncoderConfigurationOptions":
 		return BuildGetVideoEncoderConfigurationOptionsResponse(cam), http.StatusOK, true
 	case "GetAudioSources":
@@ -245,6 +273,12 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 			return xmlOut, http.StatusOK, true
 		}
 		return BuildSOAPFault("ter:NoConfig", "unknown audio source configuration token: "+token), http.StatusBadRequest, true
+	case "GetCompatibleAudioSourceConfigurations":
+		return BuildGetCompatibleAudioSourceConfigurationsResponse(cam), http.StatusOK, true
+	case "GetAudioSourceConfigurationOptions":
+		return BuildGetAudioSourceConfigurationOptionsResponse(cam), http.StatusOK, true
+	case "SetAudioSourceConfiguration":
+		return BuildSetAudioSourceConfigurationResponse(), http.StatusOK, true
 	case "GetAudioEncoderConfigurations":
 		return BuildGetAudioEncoderConfigurationsResponse(cam), http.StatusOK, true
 	case "GetAudioEncoderConfiguration":
@@ -253,8 +287,18 @@ func (s *VirtualCameraServer) dispatchSOAP(cam config.Camera, settings config.Se
 			return xmlOut, http.StatusOK, true
 		}
 		return BuildSOAPFault("ter:NoConfig", "unknown audio encoder configuration token: "+token), http.StatusBadRequest, true
+	case "GetCompatibleAudioEncoderConfigurations":
+		return BuildGetCompatibleAudioEncoderConfigurationsResponse(cam), http.StatusOK, true
+	case "SetAudioEncoderConfiguration":
+		return BuildSetAudioEncoderConfigurationResponse(), http.StatusOK, true
 	case "GetAudioEncoderConfigurationOptions":
 		return BuildGetAudioEncoderConfigurationOptionsResponse(cam), http.StatusOK, true
+	case "SetSynchronizationPoint":
+		token := params["ProfileToken"]
+		if token != "" && token != "profile_1" && (token != "profile_2" || !HasSubProfile(cam)) {
+			return BuildSOAPFault("ter:NoProfile", "unknown profile token: "+token), http.StatusBadRequest, true
+		}
+		return BuildSetSynchronizationPointResponse(), http.StatusOK, true
 	case "GetStreamUri":
 		token := params["ProfileToken"]
 		if token == "profile_2" && !HasSubProfile(cam) {

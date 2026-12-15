@@ -346,9 +346,42 @@ func profileVideoBitrate(cam config.Camera, isSub bool) int {
 		return 768
 	}
 	if cam.CodecMode == config.CodecTranscodeH264 {
-		return 2500
+		return 2000
 	}
 	return 4096
+}
+
+func videoEncoderConfigBody(tag, token, name string, w, h, fps, bitrate, govLen int) string {
+	return fmt.Sprintf(`
+      <%s token="%s">
+        <tt:Name>%s</tt:Name>
+        <tt:UseCount>1</tt:UseCount>
+        <tt:Encoding>H264</tt:Encoding>
+        <tt:Resolution>
+          <tt:Width>%d</tt:Width>
+          <tt:Height>%d</tt:Height>
+        </tt:Resolution>
+        <tt:Quality>5</tt:Quality>
+        <tt:RateControl>
+          <tt:FrameRateLimit>%d</tt:FrameRateLimit>
+          <tt:EncodingInterval>1</tt:EncodingInterval>
+          <tt:BitrateLimit>%d</tt:BitrateLimit>
+        </tt:RateControl>
+        <tt:H264>
+          <tt:GovLength>%d</tt:GovLength>
+          <tt:H264Profile>Main</tt:H264Profile>
+        </tt:H264>
+        <tt:Multicast>
+          <tt:Address>
+            <tt:Type>IPv4</tt:Type>
+            <tt:IPv4Address>0.0.0.0</tt:IPv4Address>
+          </tt:Address>
+          <tt:Port>0</tt:Port>
+          <tt:TTL>0</tt:TTL>
+          <tt:AutoStart>false</tt:AutoStart>
+        </tt:Multicast>
+        <tt:SessionTimeout>PT60S</tt:SessionTimeout>
+      </%s>`, esc(tag), esc(token), esc(name), w, h, fps, bitrate, govLen, esc(tag))
 }
 
 func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub bool) string {
@@ -375,6 +408,7 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub 
 		fps = 20
 	}
 	govLen := profileGovLength(cam, isSub, fps)
+	videoEncBlock := videoEncoderConfigBody("tt:VideoEncoderConfiguration", "video_enc_"+token, name+"_H264", w, h, fps, bitrate, govLen)
 
 	return fmt.Sprintf(`
       <trt:Profiles token="%s" fixed="true">
@@ -384,30 +418,9 @@ func profileXML(cam config.Camera, token, name string, w, h, bitrate int, isSub 
           <tt:UseCount>%d</tt:UseCount>
           <tt:SourceToken>video_1</tt:SourceToken>
           <tt:Bounds x="0" y="0" width="%d" height="%d"/>
-        </tt:VideoSourceConfiguration>%s
-        <tt:VideoEncoderConfiguration token="video_enc_%s">
-          <tt:Name>%s</tt:Name>
-          <tt:UseCount>1</tt:UseCount>
-          <tt:Encoding>H264</tt:Encoding>
-          <tt:Resolution>
-            <tt:Width>%d</tt:Width>
-            <tt:Height>%d</tt:Height>
-          </tt:Resolution>
-          <tt:Quality>5</tt:Quality>
-          <tt:RateControl>
-            <tt:FrameRateLimit>%d</tt:FrameRateLimit>
-            <tt:EncodingInterval>1</tt:EncodingInterval>
-            <tt:BitrateLimit>%d</tt:BitrateLimit>
-          </tt:RateControl>
-          <tt:H264>
-            <tt:GovLength>%d</tt:GovLength>
-            <tt:H264Profile>Main</tt:H264Profile>
-          </tt:H264>
-          <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-        </tt:VideoEncoderConfiguration>%s
+        </tt:VideoSourceConfiguration>%s%s%s
       </trt:Profiles>`,
-		esc(token), esc(name), srcUseCount, cam.Width, cam.Height, audioSourceBlock, esc(token), esc(name+"_H264"),
-		w, h, fps, bitrate, govLen, audioEncoderBlock,
+		esc(token), esc(name), srcUseCount, cam.Width, cam.Height, audioSourceBlock, videoEncBlock, audioEncoderBlock,
 	)
 }
 
@@ -461,61 +474,139 @@ func BuildGetVideoSourcesResponse(cam config.Camera) string {
     </trt:GetVideoSourcesResponse>`, fps, cam.Width, cam.Height))
 }
 
+func videoSourceUseCount(cam config.Camera) int {
+	if HasSubProfile(cam) {
+		return 2
+	}
+	return 1
+}
+
+func videoSourceBounds(cam config.Camera) (int, int) {
+	w, h := cam.Width, cam.Height
+	if w <= 0 {
+		w = 1920
+	}
+	if h <= 0 {
+		h = 1080
+	}
+	return w, h
+}
+
 func BuildGetVideoSourceConfigurationsResponse(cam config.Camera) string {
+	w, h := videoSourceBounds(cam)
 	return soapEnvelope(fmt.Sprintf(`
     <trt:GetVideoSourceConfigurationsResponse>
       <trt:Configurations token="video_src_1">
         <tt:Name>VideoSourceConfig</tt:Name>
-        <tt:UseCount>2</tt:UseCount>
+        <tt:UseCount>%d</tt:UseCount>
         <tt:SourceToken>video_1</tt:SourceToken>
         <tt:Bounds x="0" y="0" width="%d" height="%d"/>
       </trt:Configurations>
-    </trt:GetVideoSourceConfigurationsResponse>`, cam.Width, cam.Height))
+    </trt:GetVideoSourceConfigurationsResponse>`, videoSourceUseCount(cam), w, h))
 }
 
-func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
+func BuildGetVideoSourceConfigurationResponse(cam config.Camera, token string) (string, bool) {
+	if token != "" && token != "video_src_1" {
+		return "", false
+	}
+	w, h := videoSourceBounds(cam)
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetVideoSourceConfigurationResponse>
+      <trt:Configuration token="video_src_1">
+        <tt:Name>VideoSourceConfig</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:SourceToken>video_1</tt:SourceToken>
+        <tt:Bounds x="0" y="0" width="%d" height="%d"/>
+      </trt:Configuration>
+    </trt:GetVideoSourceConfigurationResponse>`, videoSourceUseCount(cam), w, h)), true
+}
+
+func BuildGetCompatibleVideoSourceConfigurationsResponse(cam config.Camera) string {
+	w, h := videoSourceBounds(cam)
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetCompatibleVideoSourceConfigurationsResponse>
+      <trt:Configurations token="video_src_1">
+        <tt:Name>VideoSourceConfig</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:SourceToken>video_1</tt:SourceToken>
+        <tt:Bounds x="0" y="0" width="%d" height="%d"/>
+      </trt:Configurations>
+    </trt:GetCompatibleVideoSourceConfigurationsResponse>`, videoSourceUseCount(cam), w, h))
+}
+
+func BuildGetVideoSourceConfigurationOptionsResponse(cam config.Camera) string {
+	w, h := videoSourceBounds(cam)
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetVideoSourceConfigurationOptionsResponse>
+      <trt:Options>
+        <tt:BoundsRange>
+          <tt:XRange><tt:Min>0</tt:Min><tt:Max>0</tt:Max></tt:XRange>
+          <tt:YRange><tt:Min>0</tt:Min><tt:Max>0</tt:Max></tt:YRange>
+          <tt:WidthRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:WidthRange>
+          <tt:HeightRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:HeightRange>
+        </tt:BoundsRange>
+        <tt:VideoSourceTokensAvailable>video_1</tt:VideoSourceTokensAvailable>
+      </trt:Options>
+    </trt:GetVideoSourceConfigurationOptionsResponse>`, w, w, h, h))
+}
+
+func videoEncoderConfigsListXML(cam config.Camera) string {
 	fps := cam.FPS
 	if fps <= 0 {
 		fps = 20
 	}
 	mw, mh := mainDimensions(cam)
 	var sb strings.Builder
-	sb.WriteString("<trt:GetVideoEncoderConfigurationsResponse>")
-	sb.WriteString(fmt.Sprintf(`
-      <trt:Configurations token="video_enc_profile_1">
-        <tt:Name>MainStream_H264</tt:Name>
-        <tt:UseCount>1</tt:UseCount>
-        <tt:Encoding>H264</tt:Encoding>
-        <tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
-        <tt:Quality>5</tt:Quality>
-        <tt:RateControl>
-          <tt:FrameRateLimit>%d</tt:FrameRateLimit>
-          <tt:EncodingInterval>1</tt:EncodingInterval>
-          <tt:BitrateLimit>%d</tt:BitrateLimit>
-        </tt:RateControl>
-        <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
-        <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-      </trt:Configurations>`, mw, mh, fps, profileVideoBitrate(cam, false), profileGovLength(cam, false, fps)))
+	sb.WriteString(videoEncoderConfigBody("trt:Configurations", "video_enc_profile_1", "MainStream_H264", mw, mh, fps, profileVideoBitrate(cam, false), profileGovLength(cam, false, fps)))
 	if HasSubProfile(cam) {
 		sw, sh := subDimensions(cam)
-		sb.WriteString(fmt.Sprintf(`
-      <trt:Configurations token="video_enc_profile_2">
-        <tt:Name>SubStream_H264</tt:Name>
-        <tt:UseCount>1</tt:UseCount>
-        <tt:Encoding>H264</tt:Encoding>
-        <tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
-        <tt:Quality>5</tt:Quality>
-        <tt:RateControl>
-          <tt:FrameRateLimit>%d</tt:FrameRateLimit>
-          <tt:EncodingInterval>1</tt:EncodingInterval>
-          <tt:BitrateLimit>%d</tt:BitrateLimit>
-        </tt:RateControl>
-        <tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
-        <tt:SessionTimeout>PT60S</tt:SessionTimeout>
-      </trt:Configurations>`, sw, sh, fps, profileVideoBitrate(cam, true), profileGovLength(cam, true, fps)))
+		sb.WriteString(videoEncoderConfigBody("trt:Configurations", "video_enc_profile_2", "SubStream_H264", sw, sh, fps, profileVideoBitrate(cam, true), profileGovLength(cam, true, fps)))
 	}
-	sb.WriteString("</trt:GetVideoEncoderConfigurationsResponse>")
-	return soapEnvelope(sb.String())
+	return sb.String()
+}
+
+func BuildGetVideoEncoderConfigurationsResponse(cam config.Camera) string {
+	return soapEnvelope("<trt:GetVideoEncoderConfigurationsResponse>" + videoEncoderConfigsListXML(cam) + "</trt:GetVideoEncoderConfigurationsResponse>")
+}
+
+func BuildGetCompatibleVideoEncoderConfigurationsResponse(cam config.Camera) string {
+	return soapEnvelope("<trt:GetCompatibleVideoEncoderConfigurationsResponse>" + videoEncoderConfigsListXML(cam) + "</trt:GetCompatibleVideoEncoderConfigurationsResponse>")
+}
+
+func BuildGetVideoEncoderConfigurationResponse(cam config.Camera, token string) (string, bool) {
+	fps := cam.FPS
+	if fps <= 0 {
+		fps = 20
+	}
+	switch token {
+	case "", "video_enc_profile_1":
+		mw, mh := mainDimensions(cam)
+		return soapEnvelope("<trt:GetVideoEncoderConfigurationResponse>" +
+			videoEncoderConfigBody("trt:Configuration", "video_enc_profile_1", "MainStream_H264", mw, mh, fps, profileVideoBitrate(cam, false), profileGovLength(cam, false, fps)) +
+			"</trt:GetVideoEncoderConfigurationResponse>"), true
+	case "video_enc_profile_2":
+		if !HasSubProfile(cam) {
+			return "", false
+		}
+		sw, sh := subDimensions(cam)
+		return soapEnvelope("<trt:GetVideoEncoderConfigurationResponse>" +
+			videoEncoderConfigBody("trt:Configuration", "video_enc_profile_2", "SubStream_H264", sw, sh, fps, profileVideoBitrate(cam, true), profileGovLength(cam, true, fps)) +
+			"</trt:GetVideoEncoderConfigurationResponse>"), true
+	default:
+		return "", false
+	}
+}
+
+func BuildGetGuaranteedNumberOfVideoEncoderInstancesResponse(cam config.Camera) string {
+	count := 1
+	if HasSubProfile(cam) {
+		count = 2
+	}
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse>
+      <trt:TotalNumber>%d</trt:TotalNumber>
+      <trt:H264>%d</trt:H264>
+    </trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse>`, count, count))
 }
 
 func BuildGetVideoEncoderConfigurationOptionsResponse(cam config.Camera) string {
@@ -652,6 +743,82 @@ func BuildGetAudioEncoderConfigurationOptionsResponse(cam config.Camera) string 
         </tt:Options>
       </trt:Options>
     </trt:GetAudioEncoderConfigurationOptionsResponse>`)
+}
+
+func BuildGetCompatibleAudioSourceConfigurationsResponse(cam config.Camera) string {
+	if !cam.AudioEnabled {
+		return soapEnvelope(`<trt:GetCompatibleAudioSourceConfigurationsResponse/>`)
+	}
+	useCount := videoSourceUseCount(cam)
+	return soapEnvelope(fmt.Sprintf(`
+    <trt:GetCompatibleAudioSourceConfigurationsResponse>
+      <trt:Configurations token="audio_src_1">
+        <tt:Name>AudioSourceConfig</tt:Name>
+        <tt:UseCount>%d</tt:UseCount>
+        <tt:SourceToken>audio_1</tt:SourceToken>
+      </trt:Configurations>
+    </trt:GetCompatibleAudioSourceConfigurationsResponse>`, useCount))
+}
+
+func BuildGetAudioSourceConfigurationOptionsResponse(cam config.Camera) string {
+	if !cam.AudioEnabled {
+		return soapEnvelope(`<trt:GetAudioSourceConfigurationOptionsResponse><trt:Options/></trt:GetAudioSourceConfigurationOptionsResponse>`)
+	}
+	return soapEnvelope(`
+    <trt:GetAudioSourceConfigurationOptionsResponse>
+      <trt:Options>
+        <tt:InputTokensAvailable>audio_1</tt:InputTokensAvailable>
+      </trt:Options>
+    </trt:GetAudioSourceConfigurationOptionsResponse>`)
+}
+
+func BuildGetCompatibleAudioEncoderConfigurationsResponse(cam config.Camera) string {
+	if !cam.AudioEnabled {
+		return soapEnvelope(`<trt:GetCompatibleAudioEncoderConfigurationsResponse/>`)
+	}
+	mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate := profileAudioEncoderMeta(cam, false)
+	var sb strings.Builder
+	sb.WriteString("<trt:GetCompatibleAudioEncoderConfigurationsResponse>")
+	sb.WriteString(audioEncoderConfigBody("trt:Configurations", mainTok, mainName, mainUse, mainEnc, mainBitrate, mainRate))
+	if HasSubProfile(cam) {
+		subTok, subName, subUse, subEnc, subBitrate, subRate := profileAudioEncoderMeta(cam, true)
+		if subTok != mainTok {
+			sb.WriteString(audioEncoderConfigBody("trt:Configurations", subTok, subName, subUse, subEnc, subBitrate, subRate))
+		}
+	}
+	sb.WriteString("</trt:GetCompatibleAudioEncoderConfigurationsResponse>")
+	return soapEnvelope(sb.String())
+}
+
+func BuildSetSynchronizationPointResponse() string {
+	return soapEnvelope(`<trt:SetSynchronizationPointResponse/>`)
+}
+
+func BuildSetVideoEncoderConfigurationResponse() string {
+	return soapEnvelope(`<trt:SetVideoEncoderConfigurationResponse/>`)
+}
+
+func BuildSetVideoSourceConfigurationResponse() string {
+	return soapEnvelope(`<trt:SetVideoSourceConfigurationResponse/>`)
+}
+
+func BuildSetAudioSourceConfigurationResponse() string {
+	return soapEnvelope(`<trt:SetAudioSourceConfigurationResponse/>`)
+}
+
+func BuildSetAudioEncoderConfigurationResponse() string {
+	return soapEnvelope(`<trt:SetAudioEncoderConfigurationResponse/>`)
+}
+
+func BuildGetNetworkDefaultGatewayResponse() string {
+	return soapEnvelope(`<tds:GetNetworkDefaultGatewayResponse><tds:NetworkGateway/></tds:GetNetworkDefaultGatewayResponse>`)
+}
+
+func BuildGetWsdlUrlResponse(baseURL string) string {
+	return soapEnvelope(fmt.Sprintf(`
+    <tds:GetWsdlUrlResponse>
+      <tds:WsdlUrl>%s/onvif/device_service?wsdl</tds:WsdlUrl>
+    </tds:GetWsdlUrlResponse>`, esc(baseURL)))
 }
 
 func BuildGetStreamUriResponse(rtspURI string) string {

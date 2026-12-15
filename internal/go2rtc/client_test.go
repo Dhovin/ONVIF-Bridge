@@ -120,10 +120,10 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if nestStreams["office_camera_main_raw"] != "nest:?client_id=cid&device_id=did" {
 		t.Fatalf("unexpected Nest _main_raw stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
+	if nestStreams["office_camera_main"] != "ffmpeg:office_camera_main_raw#width=-2#height=1080#video=h264#bitrate=2000k#audio=aac" {
 		t.Fatalf("unexpected Nest _main transcode stream: %+v", nestStreams)
 	}
-	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac/16000" {
+	if nestStreams["office_camera_sub"] != "ffmpeg:office_camera_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac" {
 		t.Fatalf("expected derived low-res _sub from _main_raw, got %+v", nestStreams)
 	}
 	if !NeedsYAMLReload(nestCam) {
@@ -140,7 +140,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		MainStreamURL: "nest:?device_id=db1",
 	}
 	dbStreams := BuildCameraStreams(doorbellCam, 8554)
-	if dbStreams["front_door_doorbell_main"] != "ffmpeg:front_door_doorbell_main_raw#width=-2#height=1080#video=h264#bitrate=2500k" {
+	if dbStreams["front_door_doorbell_main"] != "ffmpeg:front_door_doorbell_main_raw#width=-2#height=1080#video=h264#bitrate=2000k" {
 		t.Fatalf("expected height capped at 1080 without audio, got %q", dbStreams["front_door_doorbell_main"])
 	}
 
@@ -155,7 +155,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	}
 	wyzeStreams := BuildCameraStreams(wyzeCam, 8554)
 	if wyzeStreams["back_yard_cam_main_raw"] != wyzeCam.MainStreamURL ||
-		wyzeStreams["back_yard_cam_main"] != "ffmpeg:back_yard_cam_main_raw#width=-2#height=1080#video=h264#bitrate=2500k#audio=aac/16000" {
+		wyzeStreams["back_yard_cam_main"] != "ffmpeg:back_yard_cam_main_raw#width=-2#height=1080#video=h264#bitrate=2000k#audio=aac" {
 		t.Fatalf("unexpected Wyze KVS transcode streams: %+v", wyzeStreams)
 	}
 
@@ -172,7 +172,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 	if _, hasRaw := rtspStreams["patio_main_raw"]; hasRaw {
 		t.Fatalf("expected direct RTSP transcode without _raw stream, got %+v", rtspStreams)
 	}
-	if rtspStreams["patio_main"] != "ffmpeg:rtsp://user:pass@192.168.1.50/stream1#width=-2#height=720#video=h264#bitrate=2500k#audio=aac/16000" {
+	if rtspStreams["patio_main"] != "ffmpeg:rtsp://user:pass@192.168.1.50/stream1#width=-2#height=720#video=h264#bitrate=2000k#audio=aac" {
 		t.Fatalf("unexpected direct RTSP transcode string: %q", rtspStreams["patio_main"])
 	}
 
@@ -214,15 +214,15 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
 	}
 	yamlStr := string(raw)
-	for _, forbidden := range []string{"-tune:v zerolatency", "-use_wallclock_as_timestamps", "first_pts=0", "-probesize", "-analyzeduration", "-bsf:v dump_extra", "-avoid_negative_ts", "-aud 1", "ice_servers"} {
+	for _, forbidden := range []string{"-tune:v zerolatency", "-use_wallclock_as_timestamps", "first_pts=0", "-probesize", "-analyzeduration", "-bsf:v dump_extra", "-avoid_negative_ts", "-aud 1", "+discardcorrupt", "ice_servers"} {
 		if strings.Contains(yamlStr, forbidden) {
 			t.Fatalf("expected go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, yamlStr)
 		}
 	}
 	for _, want := range []string{
-		"+discardcorrupt+nobuffer",
+		"-fflags +nobuffer -flags low_delay -err_detect ignore_err",
 		"-timeout 15000000",
-		"-c:a aac -ac 1 -b:a 64k",
+		"-c:a aac -ar 16000 -ac 1 -b:a 64k",
 		"aresample=async=1000:min_hard_comp=0.100",
 		"-fps_mode vfr",
 		"-force_key_frames expr:gte(t,n_forced*2)",
@@ -286,8 +286,11 @@ func TestHardwareAccelSelection(t *testing.T) {
 	for _, want := range []string{
 		"h264_nvenc",
 		"-tune:v ll",
-		"-rc:v cbr",
-		"-strict_gop 1",
+		"-rc:v vbr",
+		"-cq:v 26",
+		"-init_qpI 28",
+		"-bsf:v dump_extra",
+		"-ar 16000",
 		"-force_key_frames expr:gte(t,n_forced*2)",
 		"-fps_mode vfr",
 		"-bf 0",
@@ -297,7 +300,7 @@ func TestHardwareAccelSelection(t *testing.T) {
 			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
 		}
 	}
-	for _, forbidden := range []string{"-aud 1", "-bsf:v dump_extra", "-avoid_negative_ts"} {
+	for _, forbidden := range []string{"-aud 1", "-avoid_negative_ts", "-rc:v cbr", "-strict_gop 1", "+discardcorrupt"} {
 		if strings.Contains(string(b1), forbidden) {
 			t.Fatalf("expected nvenc go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, string(b1))
 		}

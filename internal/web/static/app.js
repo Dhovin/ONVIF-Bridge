@@ -648,6 +648,8 @@ function openEditModal(id) {
   $("editCamName").value = c.name;
   $("editCamPort").value = c.onvif_port;
   $("editCamIP").value = c.assigned_ip || "";
+  $("editCamWidth").value = c.width || 1920;
+  $("editCamHeight").value = c.height || 1080;
   $("editCamCodec").value = c.codec_mode || "passthrough";
   $("editCamAudio").checked = !!c.audio_enabled;
   $("editCamKeepAlive").checked = !!c.keep_alive;
@@ -666,6 +668,8 @@ $("editCamForm").addEventListener("submit", async (e) => {
         name: $("editCamName").value.trim(),
         onvif_port: parseInt($("editCamPort").value, 10),
         assigned_ip: $("editCamIP").value.trim(),
+        width: parseInt($("editCamWidth").value, 10) || 1920,
+        height: parseInt($("editCamHeight").value, 10) || 1080,
         codec_mode: $("editCamCodec").value,
         audio_enabled: $("editCamAudio").checked,
         keep_alive: $("editCamKeepAlive").checked,

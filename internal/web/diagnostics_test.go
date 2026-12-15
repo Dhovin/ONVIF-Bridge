@@ -382,3 +382,53 @@ func TestNestDiagnosticsProbeKeepAliveAndSurgicalReconnect(t *testing.T) {
 		t.Fatalf("expected keep_alive toggled to false, got %+v err=%v", updatedCam, err)
 	}
 }
+
+func TestUpdateCameraDimensionsRecomputesSubDimensions(t *testing.T) {
+	dataDir := t.TempDir()
+	boot := config.BootstrapConfig{
+		DataDir:        dataDir,
+		Go2RTCAPIPort:  1984,
+		Go2RTCRTSPPort: 8554,
+		NetworkMode:    config.NetworkModePorts,
+		BaseONVIFPort:  8001,
+	}
+	st, err := store.New(dataDir, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cam, err := st.AddCamera(config.Camera{
+		Name:          "Front Door doorbell",
+		Slug:          "front_door_doorbell",
+		Provider:      "nest",
+		MainStreamURL: "nest:?device_id=db1",
+		Width:         1920,
+		Height:        1080,
+		SubWidth:      640,
+		SubHeight:     360,
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	g2r := go2rtc.NewManager(boot, logger)
+	nm := netmgr.NewManager(logger)
+	om := onvif.NewManager(st, g2r, nm, logger)
+	srv := NewServer(st, g2r, provider.NewRegistry(), om, logger)
+
+	req := httptest.NewRequest(http.MethodPut, "/api/cameras/"+cam.ID, strings.NewReader(`{"width":1080,"height":1080}`))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/cameras failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	updated, err := st.GetCamera(cam.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Width != 1080 || updated.Height != 1080 || updated.SubWidth != 360 || updated.SubHeight != 360 {
+		t.Fatalf("expected 1080x1080 main and 360x360 sub, got %dx%d main and %dx%d sub", updated.Width, updated.Height, updated.SubWidth, updated.SubHeight)
+	}
+}

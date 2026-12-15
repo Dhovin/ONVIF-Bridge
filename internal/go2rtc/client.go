@@ -259,7 +259,7 @@ func buildTranscodeStreamSourceWithAudio(inputRef, audioCodec string, targetHeig
 func BuildTranscodeStreamSource(inputRef string, audioEnabled bool, targetHeight int, bitrate string) string {
 	audioCodec := ""
 	if audioEnabled {
-		audioCodec = "aac/16000"
+		audioCodec = "aac"
 	}
 	return buildTranscodeStreamSourceWithAudio(inputRef, audioCodec, targetHeight, bitrate)
 }
@@ -309,7 +309,7 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 	if mainTargetH <= 0 || mainTargetH > 1080 {
 		mainTargetH = 1080
 	}
-	addStream(cam.Slug+"_main", cam.MainStreamURL, mainTargetH, "2500k")
+	addStream(cam.Slug+"_main", cam.MainStreamURL, mainTargetH, "2000k")
 
 	if strings.TrimSpace(cam.SubStreamURL) != "" {
 		subTargetH := cam.SubHeight
@@ -331,7 +331,7 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 			if cam.CodecMode != config.CodecTranscodeH264 && cam.Provider == "wyze" {
 				audioCodec = "copy"
 			} else {
-				audioCodec = "aac/16000"
+				audioCodec = "aac"
 			}
 		}
 		out[cam.Slug+"_sub"] = buildTranscodeStreamSourceWithAudio(subInputRef, audioCodec, subTargetH, "512k")

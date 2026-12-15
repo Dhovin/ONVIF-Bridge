@@ -611,7 +611,7 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 		t.Fatalf("expected Wyze KVS profiles to share audio_enc_1, got:\n%s", wyzeProfs)
 	}
 
-	// 3. 1440x1440 transcoded Nest Doorbell reports 1080x1080 (BitrateLimit 2500) on profile_1
+	// 3. 1440x1440 transcoded Nest Doorbell reports 1080x1080 (BitrateLimit 2000) on profile_1
 	// and proportional 360x360 (BitrateLimit 512) on derived profile_2.
 	doorbellCam := config.Camera{
 		ID:            "nest-db",
@@ -631,7 +631,7 @@ func TestDualProfilesAndProviderAudioMetadata(t *testing.T) {
 	for _, want := range []string{
 		"<tt:Width>1080</tt:Width>",
 		"<tt:Height>1080</tt:Height>",
-		"<tt:BitrateLimit>2500</tt:BitrateLimit>",
+		"<tt:BitrateLimit>2000</tt:BitrateLimit>",
 		"<tt:Width>360</tt:Width>",
 		"<tt:Height>360</tt:Height>",
 		"<tt:BitrateLimit>512</tt:BitrateLimit>",
@@ -1148,5 +1148,117 @@ func TestStreamKeepAliveLifecycle(t *testing.T) {
 	ka.StopAll()
 	if after := ka.Status("cam-1"); after.Enabled || after.Active {
 		t.Fatalf("expected cam-1 worker removed after StopAll, got %+v", after)
+	}
+}
+
+func TestProfileSComplianceEndpoints(t *testing.T) {
+	settings := testSettings()
+	cam := config.Camera{
+		ID:            "nest-db",
+		Slug:          "front_door_doorbell",
+		Provider:      "nest",
+		Name:          "Front Door doorbell",
+		Manufacturer:  "Google Nest",
+		Model:         "Nest Doorbell",
+		VirtualMAC:    "02:f5:ec:d2:7a:c4",
+		ONVIFPort:     8003,
+		MainStreamURL: "nest:?device_id=db1",
+		Width:         1080,
+		Height:        1080,
+		SubWidth:      360,
+		SubHeight:     360,
+		FPS:           20,
+		AudioEnabled:  true,
+		CodecMode:     config.CodecTranscodeH264,
+		Enabled:       true,
+	}
+	ep := netmgr.CameraEndpoint{BindIP: "127.0.0.1", AdvertiseIP: "127.0.0.1", ONVIFPort: 0, RTSPHost: "127.0.0.1", RTSPPort: 8554, VirtualMAC: cam.VirtualMAC}
+	srv := NewVirtualCameraServer(cam, settings, ep, fakeSnapshotFetcher{}, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop(context.Background())
+	srv.Endpoint.AdvertiseIP = "127.0.0.1"
+
+	client := &http.Client{}
+	deviceURL := srv.baseURL() + "/onvif/device_service"
+	mediaURL := srv.baseURL() + "/onvif/media_service"
+
+	// 1. GetProfiles & GetVideoEncoderConfigurations include <tt:Multicast> in VideoEncoderConfiguration.
+	profsBody, status, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("GetProfiles failed: status=%d err=%v", status, err)
+	}
+	if strings.Count(string(profsBody), "<tt:Multicast>") != 4 {
+		t.Fatalf("expected 4 <tt:Multicast> blocks (2 video + 2 audio), got %d:\n%s", strings.Count(string(profsBody), "<tt:Multicast>"), string(profsBody))
+	}
+
+	vecBody, status, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:GetVideoEncoderConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("GetVideoEncoderConfigurations failed: status=%d err=%v", status, err)
+	}
+	if strings.Count(string(vecBody), "<tt:Multicast>") != 2 {
+		t.Fatalf("expected 2 <tt:Multicast> blocks in GetVideoEncoderConfigurations, got:\n%s", string(vecBody))
+	}
+
+	// 2. GetVideoEncoderConfiguration singular + unknown fault.
+	for _, tok := range []string{"video_enc_profile_1", "video_enc_profile_2"} {
+		body, st, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+			`<trt:GetVideoEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>`+tok+`</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>`)
+		if err != nil || st != http.StatusOK || !strings.Contains(string(body), `token="`+tok+`"`) || !strings.Contains(string(body), "<tt:Multicast>") {
+			t.Fatalf("GetVideoEncoderConfiguration(%s) failed: status=%d err=%v body=%s", tok, st, err, string(body))
+		}
+	}
+	badVec, st, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:GetVideoEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>video_enc_99</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>`)
+	if err != nil || st != http.StatusBadRequest || !strings.Contains(string(badVec), "ter:NoConfig") {
+		t.Fatalf("expected ter:NoConfig for video_enc_99, got status=%d err=%v body=%s", st, err, string(badVec))
+	}
+
+	// 3. GetVideoSourceConfiguration singular + unknown fault.
+	vscBody, st, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:GetVideoSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>video_src_1</trt:ConfigurationToken></trt:GetVideoSourceConfiguration>`)
+	if err != nil || st != http.StatusOK || !strings.Contains(string(vscBody), `token="video_src_1"`) {
+		t.Fatalf("GetVideoSourceConfiguration failed: status=%d err=%v body=%s", st, err, string(vscBody))
+	}
+	badVsc, st, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:GetVideoSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>video_src_99</trt:ConfigurationToken></trt:GetVideoSourceConfiguration>`)
+	if err != nil || st != http.StatusBadRequest || !strings.Contains(string(badVsc), "ter:NoConfig") {
+		t.Fatalf("expected ter:NoConfig for video_src_99, got status=%d err=%v body=%s", st, err, string(badVsc))
+	}
+
+	// 4. Compatible / Options / GuaranteedNumber / Sync / Setters / Device getters.
+	for _, tc := range []struct {
+		url    string
+		action string
+		want   string
+	}{
+		{mediaURL, `<trt:GetCompatibleVideoEncoderConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetCompatibleVideoEncoderConfigurations>`, `token="video_enc_profile_1"`},
+		{mediaURL, `<trt:GetCompatibleVideoSourceConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetCompatibleVideoSourceConfigurations>`, `token="video_src_1"`},
+		{mediaURL, `<trt:GetVideoSourceConfigurationOptions xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetVideoSourceConfigurationOptions>`, `<tt:VideoSourceTokensAvailable>video_1</tt:VideoSourceTokensAvailable>`},
+		{mediaURL, `<trt:GetGuaranteedNumberOfVideoEncoderInstances xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ConfigurationToken>video_src_1</trt:ConfigurationToken></trt:GetGuaranteedNumberOfVideoEncoderInstances>`, `<trt:TotalNumber>2</trt:TotalNumber>`},
+		{mediaURL, `<trt:GetCompatibleAudioSourceConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetCompatibleAudioSourceConfigurations>`, `token="audio_src_1"`},
+		{mediaURL, `<trt:GetAudioSourceConfigurationOptions xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetAudioSourceConfigurationOptions>`, `<tt:InputTokensAvailable>audio_1</tt:InputTokensAvailable>`},
+		{mediaURL, `<trt:GetCompatibleAudioEncoderConfigurations xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:GetCompatibleAudioEncoderConfigurations>`, `token="audio_enc_1"`},
+		{mediaURL, `<trt:SetSynchronizationPoint xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_1</trt:ProfileToken></trt:SetSynchronizationPoint>`, `SetSynchronizationPointResponse`},
+		{mediaURL, `<trt:SetVideoEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`, `SetVideoEncoderConfigurationResponse`},
+		{mediaURL, `<trt:SetVideoSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`, `SetVideoSourceConfigurationResponse`},
+		{mediaURL, `<trt:SetAudioSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`, `SetAudioSourceConfigurationResponse`},
+		{mediaURL, `<trt:SetAudioEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>`, `SetAudioEncoderConfigurationResponse`},
+		{deviceURL, `<tds:GetWsdlUrl xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>`, `/onvif/device_service?wsdl`},
+		{deviceURL, `<tds:GetNetworkDefaultGateway xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/>`, `GetNetworkDefaultGatewayResponse`},
+	} {
+		body, st, err := postSOAP(context.Background(), client, tc.url, "onvif", "secretpass", tc.action)
+		if err != nil || st != http.StatusOK || !strings.Contains(string(body), tc.want) {
+			t.Fatalf("action %s failed: status=%d err=%v want=%q body=%s", tc.action, st, err, tc.want, string(body))
+		}
+	}
+
+	badSync, st, err := postSOAP(context.Background(), client, mediaURL, "onvif", "secretpass",
+		`<trt:SetSynchronizationPoint xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>profile_99</trt:ProfileToken></trt:SetSynchronizationPoint>`)
+	if err != nil || st != http.StatusBadRequest || !strings.Contains(string(badSync), "ter:NoProfile") {
+		t.Fatalf("expected ter:NoProfile for SetSynchronizationPoint(profile_99), got status=%d err=%v body=%s", st, err, string(badSync))
 	}
 }

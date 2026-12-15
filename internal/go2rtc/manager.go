@@ -90,10 +90,11 @@ func runNVENCSmokeTest(ctx context.Context) (bool, string) {
 		"-c:v", "h264_nvenc",
 		"-preset:v", "p2",
 		"-tune:v", "ll",
-		"-rc:v", "cbr",
+		"-rc:v", "vbr",
+		"-cq:v", "26",
+		"-init_qpI", "28",
 		"-no-scenecut", "1",
 		"-forced-idr", "1",
-		"-strict_gop", "1",
 		"-zerolatency", "1",
 		"-b:v", "1000k",
 		"-maxrate", "1000k",
@@ -182,12 +183,12 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	hw := m.HardwareStatus(st.Settings.HWAccel)
 	h264Args := "-c:v libx264 -g 30 -keyint_min 15 -sc_threshold 0 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"
 	if hw.Active == config.HWAccelNVENC {
-		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v cbr -no-scenecut 1 -forced-idr 1 -strict_gop 1 -zerolatency 1 -pix_fmt:v yuv420p"
+		h264Args = "-c:v h264_nvenc -g 30 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v p2 -tune:v ll -rc:v vbr -cq:v 26 -init_qpI 28 -no-scenecut 1 -forced-idr 1 -zerolatency 1 -pix_fmt:v yuv420p -bsf:v dump_extra"
 	}
 	cfg.FFmpeg = map[string]string{
-		"rtsp": "-fflags +discardcorrupt+nobuffer -flags low_delay -timeout 15000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
+		"rtsp": "-fflags +nobuffer -flags low_delay -err_detect ignore_err -timeout 15000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
 		"h264": h264Args,
-		"aac":  "-c:a aac -ac 1 -b:a 64k -af aresample=async=1000:min_hard_comp=0.100",
+		"aac":  "-c:a aac -ar 16000 -ac 1 -b:a 64k -af aresample=async=1000:min_hard_comp=0.100",
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)

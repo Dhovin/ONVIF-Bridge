@@ -685,11 +685,30 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		if v, ok := patch["onvif_port"].(float64); ok && int(v) > 0 {
 			c.ONVIFPort = int(v)
 		}
+		dimsChanged := false
 		if v, ok := patch["width"].(float64); ok && int(v) > 0 {
-			c.Width = int(v)
+			if c.Width != int(v) {
+				c.Width = int(v)
+				dimsChanged = true
+			}
 		}
 		if v, ok := patch["height"].(float64); ok && int(v) > 0 {
-			c.Height = int(v)
+			if c.Height != int(v) {
+				c.Height = int(v)
+				dimsChanged = true
+			}
+		}
+		subExplicit := false
+		if v, ok := patch["sub_width"].(float64); ok && int(v) > 0 {
+			c.SubWidth = int(v)
+			subExplicit = true
+		}
+		if v, ok := patch["sub_height"].(float64); ok && int(v) > 0 {
+			c.SubHeight = int(v)
+			subExplicit = true
+		}
+		if dimsChanged && !subExplicit && strings.TrimSpace(c.SubStreamURL) == "" {
+			c.SubWidth, c.SubHeight = store.ProportionalSubDimensions(c.Width, c.Height)
 		}
 		if v, ok := patch["fps"].(float64); ok && int(v) > 0 {
 			c.FPS = int(v)

@@ -343,6 +343,15 @@
           </label>
         </div>
         <div class="row-2">
+          <label>Main Width (px)
+            <input type="number" id="editCamWidth" min="160" max="7680" step="2" required>
+          </label>
+          <label>Main Height (px)
+            <input type="number" id="editCamHeight" min="120" max="4320" step="2" required>
+          </label>
+        </div>
+        <small class="muted" style="margin-top:-6px;">Derived sub-stream resolution updates proportionally when Sub Stream URL is blank.</small>
+        <div class="row-2">
           <label>Codec Mode
             <select id="editCamCodec">
               <option value="passthrough">Passthrough</option>

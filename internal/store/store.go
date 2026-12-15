@@ -386,7 +386,7 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			if d.Width > 0 && d.Height > 0 {
 				cam.Width = d.Width
 				cam.Height = d.Height
-				cam.SubWidth, cam.SubHeight = proportionalSubDimensions(d.Width, d.Height)
+				cam.SubWidth, cam.SubHeight = ProportionalSubDimensions(d.Width, d.Height)
 			}
 			prevMigrated := cam.Metadata["nest_transcode_migrated"]
 			prevKeepAliveMigrated := cam.Metadata["nest_keepalive_migrated"]
@@ -429,7 +429,7 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 		}
 		w := intOrDefault(d.Width, 1920)
 		h := intOrDefault(d.Height, 1080)
-		sw, sh := proportionalSubDimensions(w, h)
+		sw, sh := ProportionalSubDimensions(w, h)
 		cam := config.Camera{
 			ID:               id,
 			Slug:             s.uniqueSlugLocked(d.Name, id),
@@ -468,7 +468,8 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 	return results, nil
 }
 
-func proportionalSubDimensions(w, h int) (int, int) {
+// ProportionalSubDimensions computes a 360p-height proportional sub-stream resolution rounded to even pixels.
+func ProportionalSubDimensions(w, h int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return 640, 360
 	}
