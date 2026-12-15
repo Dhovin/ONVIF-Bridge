@@ -214,7 +214,7 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		t.Fatalf("expected go2rtc.yaml to contain office_camera_main_raw, err=%v", rerr)
 	}
 	yamlStr := string(raw)
-	for _, forbidden := range []string{"-tune:v zerolatency", "-use_wallclock_as_timestamps", "first_pts=0", "-probesize", "-analyzeduration", "-bsf:v dump_extra", "-avoid_negative_ts", "-aud 1", "+discardcorrupt", "ice_servers"} {
+	for _, forbidden := range []string{"-tune:v zerolatency", "-use_wallclock_as_timestamps", "first_pts=0", "-probesize", "-analyzeduration", "-bsf:v dump_extra", "-avoid_negative_ts", "-aud 1", "+discardcorrupt", "aresample=async", "ice_servers"} {
 		if strings.Contains(yamlStr, forbidden) {
 			t.Fatalf("expected go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, yamlStr)
 		}
@@ -223,7 +223,6 @@ func TestBuildCameraStreamsTwoStageTranscodeAndSyncConfig(t *testing.T) {
 		"-fflags +nobuffer -flags low_delay -err_detect ignore_err",
 		"-timeout 15000000",
 		"-c:a aac -ar 16000 -ac 1 -b:a 64k",
-		"aresample=async=1000:min_hard_comp=0.100",
 		"-fps_mode vfr",
 		"-force_key_frames expr:gte(t,n_forced*2)",
 		"-g 30",
@@ -294,13 +293,12 @@ func TestHardwareAccelSelection(t *testing.T) {
 		"-force_key_frames expr:gte(t,n_forced*2)",
 		"-fps_mode vfr",
 		"-bf 0",
-		"aresample=async=1000:min_hard_comp=0.100",
 	} {
 		if !strings.Contains(string(b1), want) {
 			t.Fatalf("expected nvenc go2rtc.yaml to contain %q, got:\n%s", want, string(b1))
 		}
 	}
-	for _, forbidden := range []string{"-aud 1", "-avoid_negative_ts", "-rc:v cbr", "-strict_gop 1", "+discardcorrupt"} {
+	for _, forbidden := range []string{"-aud 1", "-avoid_negative_ts", "-rc:v cbr", "-strict_gop 1", "+discardcorrupt", "aresample=async"} {
 		if strings.Contains(string(b1), forbidden) {
 			t.Fatalf("expected nvenc go2rtc.yaml NOT to contain %q, got:\n%s", forbidden, string(b1))
 		}

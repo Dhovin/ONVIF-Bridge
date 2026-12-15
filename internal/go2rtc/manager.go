@@ -188,7 +188,7 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	cfg.FFmpeg = map[string]string{
 		"rtsp": "-fflags +nobuffer -flags low_delay -err_detect ignore_err -timeout 15000000 -user_agent go2rtc/ffmpeg -rtsp_transport tcp -i {input}",
 		"h264": h264Args,
-		"aac":  "-c:a aac -ar 16000 -ac 1 -b:a 64k -af aresample=async=1000:min_hard_comp=0.100",
+		"aac":  "-c:a aac -ar 16000 -ac 1 -b:a 64k",
 	}
 
 	wyzeMap := make(map[string]wyzeAccountConfig)
