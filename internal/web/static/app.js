@@ -195,6 +195,13 @@ function renderAccounts(accs) {
   for (const a of accs) {
     const row = document.createElement("div");
     row.className = "account-item";
+    const modeSelect =
+      a.provider === "wyze" && a.stream_mode !== "bridge"
+        ? `<select class="stream-mode-select" data-streammode="${a.id}" data-prev="${esc(a.stream_mode || "kvs")}" title="Switch Wyze streaming transport">
+            <option value="kvs" ${(a.stream_mode || "kvs") === "kvs" ? "selected" : ""}>Cloud KVS WebRTC</option>
+            <option value="p2p" ${a.stream_mode === "p2p" ? "selected" : ""}>Local P2P (wyze://)</option>
+          </select>`
+        : "";
     row.innerHTML = `
       <div>
         <strong>${esc(a.name)}</strong> <span class="badge">${esc(a.provider.toUpperCase())}</span>
@@ -202,12 +209,36 @@ function renderAccounts(accs) {
         ${a.last_error ? `<div class="muted" style="color:var(--warn)">${esc(a.last_error)}</div>` : ""}
       </div>
       <div class="actions">
+        ${modeSelect}
         <button class="btn sm primary" data-sync="${a.id}">Sync</button>
         <button class="btn sm danger" data-delacc="${a.id}">Remove</button>
       </div>
     `;
     list.appendChild(row);
   }
+
+  list.querySelectorAll("[data-streammode]").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const id = sel.dataset.streammode;
+      const next = sel.value;
+      const prev = sel.dataset.prev || "kvs";
+      sel.disabled = true;
+      try {
+        await api(`/api/accounts/${id}/stream-mode`, {
+          method: "PUT",
+          body: JSON.stringify({ stream_mode: next }),
+        });
+        sel.dataset.prev = next;
+        toast(`Switched Wyze to ${next.toUpperCase()} mode`);
+        refreshAll();
+      } catch (err) {
+        sel.value = prev;
+        toast("Stream mode switch failed: " + err.message, true);
+      } finally {
+        sel.disabled = false;
+      }
+    });
+  });
 
   list.querySelectorAll("[data-sync]").forEach((b) => {
     b.addEventListener("click", async () => {

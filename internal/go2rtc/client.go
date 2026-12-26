@@ -380,8 +380,8 @@ func (c *Client) RemoveCamera(ctx context.Context, slug string) error {
 }
 
 // GetSnapshot returns a JPEG frame for streamName using a short-lived cache,
-// a single retry if go2rtc returns a transient 0-byte frame during cold start,
-// and last-known-good fallback if a live frame fetch temporarily fails.
+// cold-start retries while go2rtc/WebRTC/NVENC initializes its first keyframe,
+// and recent last-known-good fallback if a live frame fetch temporarily fails.
 func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, error) {
 	c.mu.RLock()
 	cached, ok := c.frameCache[streamName]
@@ -390,8 +390,24 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 		return cached.data, nil
 	}
 
+	hasCache := ok && len(cached.data) > 0
 	data, status, err := c.fetchFrameOnce(ctx, streamName)
-	if err == nil && status == http.StatusOK && len(data) == 0 && ctx.Err() == nil {
+
+	if !hasCache {
+		// Cold start: give WebRTC + NVENC up to ~3.3s extra to emit the first keyframe.
+		for _, delay := range []time.Duration{600 * time.Millisecond, 1200 * time.Millisecond, 1500 * time.Millisecond} {
+			needsRetry := (err == nil && status == http.StatusOK && len(data) == 0) || (err != nil && status >= 500)
+			if !needsRetry || ctx.Err() != nil {
+				break
+			}
+			select {
+			case <-time.After(delay):
+				data, status, err = c.fetchFrameOnce(ctx, streamName)
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+	} else if err == nil && status == http.StatusOK && len(data) == 0 && ctx.Err() == nil {
 		select {
 		case <-time.After(500 * time.Millisecond):
 			data, status, err = c.fetchFrameOnce(ctx, streamName)
@@ -402,7 +418,7 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 
 	if err != nil {
 		c.setLastSnapshotErr(streamName, err.Error())
-		if ok && len(cached.data) > 0 {
+		if hasCache && time.Since(cached.fetchedAt) < 2*time.Minute {
 			return cached.data, nil
 		}
 		return nil, err
@@ -410,7 +426,7 @@ func (c *Client) GetSnapshot(ctx context.Context, streamName string) ([]byte, er
 	if len(data) == 0 {
 		errMsg := "empty snapshot returned by go2rtc"
 		c.setLastSnapshotErr(streamName, errMsg)
-		if ok && len(cached.data) > 0 {
+		if hasCache && time.Since(cached.fetchedAt) < 2*time.Minute {
 			return cached.data, nil
 		}
 		return nil, fmt.Errorf("%s", errMsg)

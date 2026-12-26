@@ -79,6 +79,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/accounts", s.handleCreateAccount)
 	s.mux.HandleFunc("POST /api/accounts/{id}/mfa", s.handleAccountMFA)
 	s.mux.HandleFunc("POST /api/accounts/{id}/sync", s.handleAccountSync)
+	s.mux.HandleFunc("PUT /api/accounts/{id}/stream-mode", s.handleAccountStreamMode)
 	s.mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
 	s.mux.HandleFunc("GET /api/wyze/signaling/{mac}", s.handleWyzeSignaling)
 
@@ -210,12 +211,23 @@ type accountDTO struct {
 	LastSync   string `json:"last_sync,omitempty"`
 	LastError  string `json:"last_error,omitempty"`
 	HasSession bool   `json:"has_session"`
+	StreamMode string `json:"stream_mode,omitempty"`
 }
 
 func toAccountDTO(a config.Account) accountDTO {
 	ident := a.Credentials["email"]
 	if ident == "" && a.Credentials["project_id"] != "" {
 		ident = "Project " + a.Credentials["project_id"]
+	}
+	streamMode := ""
+	if a.Provider == "wyze" {
+		if strings.TrimSpace(a.Credentials["bridge_url"]) != "" {
+			streamMode = "bridge"
+		} else if strings.EqualFold(strings.TrimSpace(a.Credentials["stream_mode"]), "p2p") {
+			streamMode = "p2p"
+		} else {
+			streamMode = "kvs"
+		}
 	}
 	return accountDTO{
 		ID:         a.ID,
@@ -225,7 +237,32 @@ func toAccountDTO(a config.Account) accountDTO {
 		LastSync:   a.LastSync,
 		LastError:  a.LastError,
 		HasSession: a.Tokens["access_token"] != "",
+		StreamMode: streamMode,
 	}
+}
+
+func sanitizeCameraForAPI(cam config.Camera) config.Camera {
+	cam.MainStreamURL = logging.RedactURL(cam.MainStreamURL)
+	cam.SubStreamURL = logging.RedactURL(cam.SubStreamURL)
+	if cam.Metadata != nil {
+		cleaned := make(map[string]string, len(cam.Metadata))
+		for k, v := range cam.Metadata {
+			if strings.EqualFold(k, "enr") {
+				continue
+			}
+			cleaned[k] = v
+		}
+		cam.Metadata = cleaned
+	}
+	return cam
+}
+
+func sanitizeCamerasForAPI(cams []config.Camera) []config.Camera {
+	out := make([]config.Camera, len(cams))
+	for i, c := range cams {
+		out[i] = sanitizeCameraForAPI(c)
+	}
+	return out
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
@@ -319,7 +356,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	saved, _ = s.store.GetAccount(saved.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"account": toAccountDTO(saved),
-		"cameras": syncedCams,
+		"cameras": sanitizeCamerasForAPI(syncedCams),
 	})
 }
 
@@ -377,7 +414,7 @@ func (s *Server) handleAccountMFA(w http.ResponseWriter, r *http.Request) {
 	saved, _ = s.store.GetAccount(saved.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"account": toAccountDTO(saved),
-		"cameras": cams,
+		"cameras": sanitizeCamerasForAPI(cams),
 	})
 }
 
@@ -396,7 +433,131 @@ func (s *Server) handleAccountSync(w http.ResponseWriter, r *http.Request) {
 	acc, _ = s.store.GetAccount(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"account": toAccountDTO(acc),
-		"cameras": cams,
+		"cameras": sanitizeCamerasForAPI(cams),
+	})
+}
+
+func (s *Server) handleAccountStreamMode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	acc, err := s.store.GetAccount(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if acc.Provider != "wyze" {
+		writeErr(w, http.StatusBadRequest, "stream mode switching is only supported for Wyze accounts")
+		return
+	}
+	if strings.TrimSpace(acc.Credentials["bridge_url"]) != "" {
+		writeErr(w, http.StatusBadRequest, "remove external Wyze Bridge Relay URL before switching stream mode")
+		return
+	}
+
+	var body struct {
+		StreamMode string `json:"stream_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(body.StreamMode))
+	if mode != "kvs" && mode != "p2p" {
+		writeErr(w, http.StatusBadRequest, "stream_mode must be 'kvs' or 'p2p'")
+		return
+	}
+
+	if acc.Credentials == nil {
+		acc.Credentials = map[string]string{}
+	}
+	acc.Credentials["stream_mode"] = mode
+	saved, err := s.store.UpsertAccount(acc)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	localPort := 8080
+	if prov, perr := s.providers.Get("wyze"); perr == nil {
+		if wp, ok := prov.(interface{ LocalWebPort() int }); ok {
+			localPort = wp.LocalWebPort()
+		}
+		if inv, ok := prov.(signalingCacheInvalidator); ok {
+			inv.InvalidateSignalingCache("")
+		}
+	}
+
+	var accountCams []config.Camera
+	for _, c := range s.store.ListCameras() {
+		if c.Provider == "wyze" && (c.AccountID == saved.ID || c.AccountID == "") {
+			accountCams = append(accountCams, c)
+		}
+	}
+
+	if mode == "p2p" {
+		needsSync := false
+		for _, c := range accountCams {
+			if _, _, ok := wyze.BuildLocalP2PStreamURLs(c); !ok {
+				needsSync = true
+				break
+			}
+		}
+		if needsSync {
+			synced, syncErr := s.syncAccount(r.Context(), saved)
+			if syncErr != nil {
+				writeErr(w, http.StatusBadGateway, "failed to sync P2P metadata from Wyze: "+syncErr.Error())
+				return
+			}
+			accountCams = synced
+		} else {
+			for _, c := range accountCams {
+				mainP2P, subP2P, ok := wyze.BuildLocalP2PStreamURLs(c)
+				if !ok {
+					continue
+				}
+				_, _ = s.store.UpdateCamera(c.ID, func(cam *config.Camera) error {
+					cam.MainStreamURL = mainP2P
+					cam.SubStreamURL = subP2P
+					if cam.Metadata == nil {
+						cam.Metadata = map[string]string{}
+					}
+					cam.Metadata["stream_backend"] = "go2rtc-p2p"
+					return nil
+				})
+			}
+		}
+	} else {
+		for _, c := range accountCams {
+			if !wyze.SupportsKVSWebRTC(c.Model) {
+				continue
+			}
+			mac := normalizeMAC(c.ProviderDeviceID)
+			if mac == "" {
+				mac = normalizeMAC(c.SerialNumber)
+			}
+			if mac == "" {
+				continue
+			}
+			_, _ = s.store.UpdateCamera(c.ID, func(cam *config.Camera) error {
+				cam.MainStreamURL = wyze.NativeKVSStreamURL(localPort, mac)
+				cam.SubStreamURL = ""
+				if cam.Metadata == nil {
+					cam.Metadata = map[string]string{}
+				}
+				cam.Metadata["stream_backend"] = "native-kvs"
+				return nil
+			})
+		}
+	}
+
+	_ = s.onvifMgr.Reconcile(r.Context())
+	if s.go2rtc != nil {
+		_ = s.go2rtc.Reload(r.Context(), s.store.Snapshot())
+	}
+
+	updatedAcc, _ := s.store.GetAccount(saved.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account": toAccountDTO(updatedAcc),
+		"cameras": sanitizeCamerasForAPI(s.store.ListCameras()),
 	})
 }
 
@@ -443,6 +604,10 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 type kvsSignaler interface {
 	GetKVSSignaling(ctx context.Context, creds, tokens map[string]string, mac string) (*wyze.KVSSignalingResponse, bool, error)
+}
+
+type signalingCacheInvalidator interface {
+	InvalidateSignalingCache(mac string)
 }
 
 type nestProber interface {
@@ -537,15 +702,24 @@ func (s *Server) handleWyzeSignaling(w http.ResponseWriter, r *http.Request) {
 		s.logger.Debug("handling wyze KVS signaling request", "mac", mac, "account_id", acc.ID)
 	}
 	sig, tokensUpdated, err := signaler.GetKVSSignaling(r.Context(), acc.Credentials, acc.Tokens, mac)
-	if tokensUpdated {
+	shouldSave := tokensUpdated
+	if err == nil && acc.LastError != "" {
+		acc.LastError = ""
+		shouldSave = true
+	}
+	if shouldSave {
 		if _, saveErr := s.store.UpsertAccount(acc); saveErr != nil {
-			s.logger.Warn("failed to persist refreshed wyze tokens", "account_id", acc.ID, "error", saveErr)
+			s.logger.Warn("failed to persist updated wyze account state", "account_id", acc.ID, "error", saveErr)
 		}
 	}
 	if err != nil {
 		s.logger.Warn("wyze KVS signaling failed", "mac", mac, "elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		status := http.StatusBadGateway
-		if errors.Is(err, wyze.ErrKVSNotSupported) {
+		var rlErr *wyze.RateLimitError
+		switch {
+		case errors.As(err, &rlErr):
+			status = http.StatusTooManyRequests
+		case errors.Is(err, wyze.ErrKVSNotSupported):
 			status = http.StatusNotFound
 		}
 		writeJSON(w, status, map[string]string{"result": err.Error(), "cam": mac})
@@ -575,6 +749,7 @@ func (s *Server) handleListCameras(w http.ResponseWriter, _ *http.Request) {
 	out := make([]cameraResponse, 0, len(rts))
 	for _, rt := range rts {
 		u, p := rt.Camera.EffectiveCredentials(settings)
+		rt.Camera = sanitizeCameraForAPI(rt.Camera)
 		out = append(out, cameraResponse{
 			CameraRuntime: rt,
 			EffectiveUser: u,
@@ -667,10 +842,10 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		if v, ok := patch["codec_mode"].(string); ok && v != "" {
 			c.CodecMode = v
 		}
-		if v, ok := patch["main_stream_url"].(string); ok && strings.TrimSpace(v) != "" {
+		if v, ok := patch["main_stream_url"].(string); ok && strings.TrimSpace(v) != "" && !strings.Contains(v, "REDACTED") {
 			c.MainStreamURL = strings.TrimSpace(v)
 		}
-		if v, ok := patch["sub_stream_url"].(string); ok {
+		if v, ok := patch["sub_stream_url"].(string); ok && !strings.Contains(v, "REDACTED") {
 			c.SubStreamURL = strings.TrimSpace(v)
 		}
 		if v, ok := patch["assigned_ip"].(string); ok {
@@ -1058,10 +1233,18 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 			out["signaling_ok"] = false
 			out["signaling_error"] = "wyze provider does not support KVS signaling"
 		} else {
+			if inv, ok := prov.(signalingCacheInvalidator); ok {
+				inv.InvalidateSignalingCache(mac)
+			}
 			sig, updated, serr := signaler.GetKVSSignaling(probeCtx, acc.Credentials, acc.Tokens, mac)
 			out["signaling_elapsed_ms"] = time.Since(sigStart).Milliseconds()
 			out["tokens_refreshed"] = updated
-			if updated {
+			shouldSave := updated
+			if serr == nil && acc.LastError != "" {
+				acc.LastError = ""
+				shouldSave = true
+			}
+			if shouldSave {
 				_, _ = s.store.UpsertAccount(acc)
 			}
 			if serr != nil {
@@ -1169,6 +1352,17 @@ func (s *Server) handleCameraReconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullReload := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("full")), "true")
+	if cam.Provider == "wyze" {
+		if prov, perr := s.providers.Get("wyze"); perr == nil {
+			if inv, ok := prov.(signalingCacheInvalidator); ok {
+				mac := normalizeMAC(cam.ProviderDeviceID)
+				if mac == "" {
+					mac = normalizeMAC(cam.SerialNumber)
+				}
+				inv.InvalidateSignalingCache(mac)
+			}
+		}
+	}
 	if s.logger != nil {
 		s.logger.Info("manual stream reconnect requested", "camera", cam.Name, "slug", cam.Slug, "full_reload", fullReload)
 	}

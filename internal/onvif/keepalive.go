@@ -77,7 +77,7 @@ func newStreamKeepAlive(baseURLFunc func() string, logger *slog.Logger) *streamK
 		staggerStep:    4 * time.Second,
 		readTimeout:    25 * time.Second,
 		initialBackoff: 3 * time.Second,
-		maxBackoff:     30 * time.Second,
+		maxBackoff:     2 * time.Minute,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
 				ResponseHeaderTimeout: 25 * time.Second,

@@ -34,11 +34,14 @@ func TestHandleWyzeSignaling(t *testing.T) {
 					},
 				},
 			})
-		case "/api/user/refresh":
+		case "/app/user/refresh_token":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "refreshed-tok",
-				"refresh_token": "refreshed-ref",
-				"user_id":       "u1",
+				"code": "1",
+				"data": map[string]any{
+					"access_token":  "refreshed-tok",
+					"refresh_token": "refreshed-ref",
+					"user_id":       "u1",
+				},
 			})
 		default:
 			http.NotFound(w, r)
@@ -92,7 +95,7 @@ func TestHandleWyzeSignaling(t *testing.T) {
 	}
 
 	client := wyze.NewClient()
-	client.AuthBaseURL = mockWyze.URL
+	client.APIBaseURL = mockWyze.URL
 	client.WebRTCBaseURL = mockWyze.URL
 	prov := wyze.NewProviderWithClient(client)
 	prov.SetLocalWebPort(8100)

@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
 )
@@ -526,6 +529,7 @@ func TestDiscoverNativeKVSAndP2PMode(t *testing.T) {
 
 func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
 	sigAttempt := 0
+	refreshAttempt := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/signaling/device/80482C28CE69":
@@ -544,11 +548,22 @@ func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
 					"servers":      []any{},
 				},
 			})
-		case "/api/user/refresh":
+		case "/app/user/refresh_token":
+			refreshAttempt++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["refresh_token"] != "old-ref" || body["sv"] != wyzeRefreshSV || body["sc"] != wyzeSC || body["app_version"] != wyzeKVSAppVersion {
+				t.Fatalf("unexpected refresh_token payload: %+v", body)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "fresh-tok",
-				"refresh_token": "fresh-ref",
-				"user_id":       "u1",
+				"code": "1",
+				"data": map[string]any{
+					"access_token":  "fresh-tok",
+					"refresh_token": "fresh-ref",
+					"user_id":       "u1",
+				},
 			})
 		default:
 			http.NotFound(w, r)
@@ -557,7 +572,7 @@ func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient()
-	client.AuthBaseURL = srv.URL
+	client.APIBaseURL = srv.URL
 	client.WebRTCBaseURL = srv.URL
 	prov := NewProviderWithClient(client)
 
@@ -568,14 +583,229 @@ func TestProviderGetKVSSignalingTokenRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetKVSSignaling refresh failed: %v", err)
 	}
-	if !updated || sigAttempt != 2 {
-		t.Fatalf("expected token refresh retry (updated=%v attempts=%d)", updated, sigAttempt)
+	if !updated || sigAttempt != 2 || refreshAttempt != 1 {
+		t.Fatalf("expected token refresh retry (updated=%v sigAttempts=%d refreshAttempts=%d)", updated, sigAttempt, refreshAttempt)
 	}
 	if tokens["access_token"] != "fresh-tok" || tokens["refresh_token"] != "fresh-ref" {
 		t.Fatalf("expected updated tokens map, got %+v", tokens)
 	}
 	if sig.SignalingURL != "wss://kvs.example.com/ok" || sig.Result != "ok" {
 		t.Fatalf("unexpected signaling response: %+v", sig)
+	}
+}
+
+func TestKVSSignalingSingleflightRefreshAndCache(t *testing.T) {
+	var refreshCalls atomic.Int32
+	var sigCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/user/refresh_token":
+			refreshCalls.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"data": map[string]any{
+					"access_token":  "single-tok",
+					"refresh_token": "single-ref",
+				},
+			})
+		case "/signaling/device/80482C28CE69":
+			sigCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer single-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"results": map[string]any{
+					"signalingUrl": "wss://kvs.example.com/cached",
+					"servers":      []any{},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.APIBaseURL = srv.URL
+	client.WebRTCBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	creds := map[string]string{"email": "single@example.com", "api_id": testUUID, "api_key": testAPIKey}
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			toks := map[string]string{"access_token": "stale-tok", "refresh_token": "stale-ref"}
+			sig, _, err := prov.GetKVSSignaling(context.Background(), creds, toks, "80482C28CE69")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if sig.SignalingURL != "wss://kvs.example.com/cached" {
+				errs <- errors.New("unexpected signaling URL: " + sig.SignalingURL)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 refresh call across 5 concurrent callers, got %d", refreshCalls.Load())
+	}
+
+	callsBeforeCache := sigCalls.Load()
+	toks := map[string]string{"access_token": "single-tok", "refresh_token": "single-ref"}
+	if _, _, err := prov.GetKVSSignaling(context.Background(), creds, toks, "80482C28CE69"); err != nil {
+		t.Fatal(err)
+	}
+	if sigCalls.Load() != callsBeforeCache {
+		t.Fatalf("expected cached signaling response without extra HTTP call (before=%d after=%d)", callsBeforeCache, sigCalls.Load())
+	}
+
+	prov.InvalidateSignalingCache("80482C28CE69")
+	if _, _, err := prov.GetKVSSignaling(context.Background(), creds, toks, "80482C28CE69"); err != nil {
+		t.Fatal(err)
+	}
+	if sigCalls.Load() != callsBeforeCache+1 {
+		t.Fatalf("expected cache invalidation to trigger fresh HTTP call")
+	}
+}
+
+func TestRateLimitCircuitBreakerRespectsResetBy(t *testing.T) {
+	var hits atomic.Int32
+	curTime := time.Date(2026, 12, 26, 20, 0, 0, 0, time.UTC)
+	resetHeader := curTime.Add(20 * time.Minute).Format("Mon Jan 2 15:04:05 MST 2006")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("X-RateLimit-Reset-By", resetHeader)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"too many requests"}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.AuthBaseURL = srv.URL
+	client.APIBaseURL = srv.URL
+	client.WebRTCBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+	prov.nowFunc = func() time.Time { return curTime }
+
+	creds := map[string]string{
+		"email":    "rl@example.com",
+		"password": "secret",
+		"api_id":   testUUID,
+		"api_key":  testAPIKey,
+	}
+	tokens := map[string]string{"access_token": "tok", "refresh_token": "ref"}
+
+	_, _, err := prov.GetKVSSignaling(context.Background(), creds, tokens, "80482C28CE69")
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *RateLimitError, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits.Load())
+	}
+
+	// Second call while cooldown is active must fail fast with zero upstream hits.
+	_, _, err2 := prov.GetKVSSignaling(context.Background(), creds, tokens, "80482C28CE69")
+	if !errors.As(err2, &rlErr) || hits.Load() != 1 {
+		t.Fatalf("expected circuit breaker to block retry (hits=%d err=%v)", hits.Load(), err2)
+	}
+}
+
+func TestKVS404EvictedTokenRecovery(t *testing.T) {
+	var sigCalls atomic.Int32
+	var objCalls atomic.Int32
+	var refCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/signaling/device/80482C28CE69":
+			sigCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer recovered-tok" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"code":3,"status":404,"details":"The requested channel is not found or not active."}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"results": map[string]any{
+					"signalingUrl": "wss://kvs.example.com/recovered",
+					"servers":      []any{},
+				},
+			})
+		case "/app/v2/home_page/get_object_list":
+			objCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "2001", "msg": "AccessTokenError"})
+		case "/app/user/refresh_token":
+			refCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "1",
+				"data": map[string]any{
+					"access_token":  "recovered-tok",
+					"refresh_token": "recovered-ref",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.APIBaseURL = srv.URL
+	client.WebRTCBaseURL = srv.URL
+	prov := NewProviderWithClient(client)
+
+	creds := map[string]string{"email": "evict@example.com", "api_id": testUUID, "api_key": testAPIKey}
+	tokens := map[string]string{"access_token": "evicted-5d-tok", "refresh_token": "old-ref"}
+
+	sig, updated, err := prov.GetKVSSignaling(context.Background(), creds, tokens, "80482C28CE69")
+	if err != nil {
+		t.Fatalf("expected automatic recovery from evicted-token 404, got %v", err)
+	}
+	if !updated || sig.SignalingURL != "wss://kvs.example.com/recovered" {
+		t.Fatalf("unexpected recovery result: updated=%v sig=%+v", updated, sig)
+	}
+	if tokens["access_token"] != "recovered-tok" || objCalls.Load() != 1 || refCalls.Load() != 1 || sigCalls.Load() != 2 {
+		t.Fatalf("unexpected call counts: obj=%d ref=%d sig=%d tok=%q", objCalls.Load(), refCalls.Load(), sigCalls.Load(), tokens["access_token"])
+	}
+}
+
+func TestBuildLocalP2PStreamURLs(t *testing.T) {
+	cam := config.Camera{
+		ProviderDeviceID: "80:48:2C:28:CE:69",
+		Model:            "HL_CAM4",
+		Metadata: map[string]string{
+			"local_ip": "10.1.20.46",
+			"p2p_id":   "MNN8LV6CR6K5USHT111A",
+			"enr":      "SECRETENR",
+			"dtls":     "true",
+		},
+	}
+	mainURL, subURL, ok := BuildLocalP2PStreamURLs(cam)
+	if !ok {
+		t.Fatalf("expected BuildLocalP2PStreamURLs ok=true")
+	}
+	if !strings.HasPrefix(mainURL, "wyze://10.1.20.46?") || !strings.Contains(mainURL, "subtype=hd") || !strings.Contains(mainURL, "enr=SECRETENR") {
+		t.Fatalf("unexpected main P2P URL: %s", mainURL)
+	}
+	if !strings.Contains(subURL, "subtype=sd") {
+		t.Fatalf("unexpected sub P2P URL: %s", subURL)
+	}
+
+	delete(cam.Metadata, "enr")
+	if _, _, ok := BuildLocalP2PStreamURLs(cam); ok {
+		t.Fatalf("expected BuildLocalP2PStreamURLs ok=false when enr missing")
 	}
 }
 

@@ -432,3 +432,127 @@ func TestUpdateCameraDimensionsRecomputesSubDimensions(t *testing.T) {
 		t.Fatalf("expected 1080x1080 main and 360x360 sub, got %dx%d main and %dx%d sub", updated.Width, updated.Height, updated.SubWidth, updated.SubHeight)
 	}
 }
+
+func TestWyzeStreamModeSwitchENRRedactionAndErrorClear(t *testing.T) {
+	mockWyze := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/signaling/device/80482C28CE69" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"results": map[string]any{
+					"signalingUrl": "wss://kvs.example.com/?X-Amz-Signature=SIG",
+					"servers":      []map[string]any{{"url": "stun:stun.l.google.com:19302"}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockWyze.Close()
+
+	dataDir := t.TempDir()
+	boot := config.BootstrapConfig{
+		DataDir:        dataDir,
+		WebPort:        8100,
+		Go2RTCAPIPort:  1984,
+		Go2RTCRTSPPort: 8554,
+		NetworkMode:    config.NetworkModePorts,
+		BaseONVIFPort:  8001,
+	}
+	st, err := store.New(dataDir, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := st.UpsertAccount(config.Account{
+		ID:        "acc-wyze-1",
+		Provider:  "wyze",
+		Name:      "Wyze Home",
+		LastError: "stale HTTP 429 error",
+		Credentials: map[string]string{
+			"email":       "user@example.com",
+			"stream_mode": "kvs",
+		},
+		Tokens: map[string]string{"access_token": "tok-ok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cam, err := st.AddCamera(config.Camera{
+		AccountID:        acc.ID,
+		Provider:         "wyze",
+		ProviderDeviceID: "80482C28CE69",
+		Name:             "Back Yard Cam",
+		Model:            "HL_CAM4",
+		MainStreamURL:    "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze",
+		Enabled:          true,
+		Metadata: map[string]string{
+			"local_ip":       "10.1.20.46",
+			"p2p_id":         "MNN8LV6CR6K5USHT111A",
+			"enr":            "TOP_SECRET_ENR_KEY",
+			"dtls":           "true",
+			"stream_backend": "native-kvs",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wyzeClient := wyze.NewClient()
+	wyzeClient.WebRTCBaseURL = mockWyze.URL
+	wyzeProv := wyze.NewProviderWithClient(wyzeClient)
+	wyzeProv.SetLocalWebPort(8100)
+	reg := provider.NewRegistry()
+	reg.Register(wyzeProv)
+
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	g2r := go2rtc.NewManager(boot, logger)
+	nm := netmgr.NewManager(logger)
+	om := onvif.NewManager(st, g2r, nm, logger)
+	srv := NewServer(st, g2r, reg, om, logger)
+
+	// 1. Successful signaling clears stale account LastError.
+	sigReq := httptest.NewRequest(http.MethodGet, "/api/wyze/signaling/80482C28CE69", nil)
+	sigRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sigRec, sigReq)
+	if sigRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from signaling, got %d: %s", sigRec.Code, sigRec.Body.String())
+	}
+	accAfter, _ := st.GetAccount(acc.ID)
+	if accAfter.LastError != "" {
+		t.Fatalf("expected stale LastError to be cleared on successful signaling, got %q", accAfter.LastError)
+	}
+
+	// 2. GET /api/cameras must omit Metadata["enr"].
+	camsReq := httptest.NewRequest(http.MethodGet, "/api/cameras", nil)
+	camsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(camsRec, camsReq)
+	if strings.Contains(camsRec.Body.String(), "TOP_SECRET_ENR_KEY") {
+		t.Fatalf("ENR leaked in GET /api/cameras response: %s", camsRec.Body.String())
+	}
+
+	// 3. PUT /api/accounts/{id}/stream-mode switches cleanly to p2p without calling Wyze cloud.
+	p2pReq := httptest.NewRequest(http.MethodPut, "/api/accounts/"+acc.ID+"/stream-mode", strings.NewReader(`{"stream_mode":"p2p"}`))
+	p2pRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(p2pRec, p2pReq)
+	if p2pRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 switching to p2p, got %d: %s", p2pRec.Code, p2pRec.Body.String())
+	}
+	if strings.Contains(p2pRec.Body.String(), "TOP_SECRET_ENR_KEY") {
+		t.Fatalf("ENR leaked in stream-mode response: %s", p2pRec.Body.String())
+	}
+	camP2P, _ := st.GetCamera(cam.ID)
+	if !strings.HasPrefix(camP2P.MainStreamURL, "wyze://10.1.20.46?") || camP2P.Metadata["stream_backend"] != "go2rtc-p2p" {
+		t.Fatalf("expected camera switched to go2rtc-p2p, got %+v", camP2P)
+	}
+
+	// 4. Switching back to kvs restores native-kvs signaling URL.
+	kvsReq := httptest.NewRequest(http.MethodPut, "/api/accounts/"+acc.ID+"/stream-mode", strings.NewReader(`{"stream_mode":"kvs"}`))
+	kvsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(kvsRec, kvsReq)
+	if kvsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 switching back to kvs, got %d: %s", kvsRec.Code, kvsRec.Body.String())
+	}
+	camKVS, _ := st.GetCamera(cam.ID)
+	if camKVS.MainStreamURL != "webrtc:http://127.0.0.1:8100/api/wyze/signaling/80482C28CE69?kvs#format=wyze" || camKVS.SubStreamURL != "" || camKVS.Metadata["stream_backend"] != "native-kvs" {
+		t.Fatalf("expected camera switched back to native-kvs, got %+v", camKVS)
+	}
+}

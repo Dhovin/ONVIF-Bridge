@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -30,8 +31,9 @@ const (
 	wyzeAppName       = "com.hualai.WyzeCam"
 	wyzeAppVer        = "com.hualai.WyzeCam___2.50.0.437"
 	wyzeAppVersion    = "2.50.0.437"
-	wyzeKVSAppVersion = "3.1.0.6"
-	wyzeKVSUserAgent  = "Wyze/3.1.0.6 (iPhone; iOS 17.1.1; Scale/3.00)"
+	wyzeKVSAppVersion = "3.1.6.1"
+	wyzeKVSUserAgent  = "Wyze/3.1.6.1 (iPhone; iOS 17.1.1; Scale/3.00)"
+	wyzeRefreshSV     = "e1fe392906d54888a9b99b88de4162d7"
 	wyzePhoneID       = "bc151f39-787b-4871-be27-5a20fd0a1937"
 	wyzeSC            = "9f275790cab94a72bd206c8876429f3c"
 	wyzeSV            = "9d74946e652647e9b6c9d59326aef104"
@@ -42,6 +44,17 @@ var (
 	ErrTokenExpired    = errors.New("wyze access token expired or invalid")
 	ErrKVSNotSupported = errors.New("wyze camera does not support WebRTC/KVS signaling")
 )
+
+// RateLimitError represents an HTTP 429 or preemptive rate-limit response from Wyze.
+type RateLimitError struct {
+	Operation string
+	ResetAt   time.Time
+	Message   string
+}
+
+func (e *RateLimitError) Error() string {
+	return e.Message
+}
 
 // MFAChallengeError is returned by Login when Wyze requires a 2FA code.
 type MFAChallengeError struct {
@@ -275,6 +288,9 @@ func (c *Client) Login(ctx context.Context, email, password, apiID, apiKey, mfaT
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, formatRateLimitError("login", resp, respBytes)
 	}
+	if rlErr := checkPreemptiveRateLimit("login", resp); rlErr != nil && resp.StatusCode >= 400 {
+		return nil, rlErr
+	}
 
 	var parsed loginResponse
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
@@ -407,6 +423,9 @@ func (c *Client) GetCameras(ctx context.Context, accessToken string) ([]Device, 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, formatRateLimitError("get_object_list", resp, respBytes)
 	}
+	if rlErr := checkPreemptiveRateLimit("get_object_list", resp); rlErr != nil && resp.StatusCode >= 400 {
+		return nil, rlErr
+	}
 
 	var parsed getObjectListResponse
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
@@ -497,36 +516,64 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		return nil, fmt.Errorf("read wyze KVS signaling response: %w", err)
 	}
 
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
+	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, formatRateLimitError("kvs_signaling", resp, respBytes)
-	case http.StatusUnauthorized:
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
 		slog.Warn("wyze KVS signaling unauthorized; token expired", "mac", cleanMAC, "http_status", resp.StatusCode)
 		return nil, ErrTokenExpired
-	case http.StatusNotFound:
-		slog.Warn("wyze camera does not support KVS WebRTC signaling", "mac", cleanMAC, "http_status", resp.StatusCode)
-		return nil, ErrKVSNotSupported
+	}
+	if rlErr := checkPreemptiveRateLimit("kvs_signaling", resp); rlErr != nil && resp.StatusCode >= 400 {
+		return nil, rlErr
 	}
 
 	var raw map[string]any
-	if err := json.Unmarshal(respBytes, &raw); err != nil {
-		slog.Warn("wyze KVS signaling invalid JSON response", "mac", cleanMAC, "http_status", resp.StatusCode, "error", err)
-		return nil, fmt.Errorf("decode wyze KVS signaling (HTTP %d): %w", resp.StatusCode, err)
+	jsonErr := json.Unmarshal(respBytes, &raw)
+
+	codeStr := ""
+	detail := ""
+	if raw != nil {
+		codeStr = anyToCodeString(raw["code"])
+		if codeStr == "" {
+			codeStr = anyToCodeString(raw["errorCode"])
+		}
+		for _, k := range []string{"details", "msg", "description", "message"} {
+			if s := anyToString(raw[k]); s != "" {
+				detail = s
+				break
+			}
+		}
+		if codeStr == "2001" || codeStr == "1001" {
+			slog.Warn("wyze KVS signaling returned expired token code", "mac", cleanMAC, "code", codeStr)
+			return nil, ErrTokenExpired
+		}
+		lowerDetail := strings.ToLower(detail)
+		if strings.Contains(lowerDetail, "token") && (strings.Contains(lowerDetail, "expire") || strings.Contains(lowerDetail, "invalid")) {
+			slog.Warn("wyze KVS signaling indicated expired/invalid token", "mac", cleanMAC, "http_status", resp.StatusCode, "detail", detail)
+			return nil, ErrTokenExpired
+		}
 	}
 
-	codeStr := anyToCodeString(raw["code"])
-	if codeStr == "" {
-		codeStr = anyToCodeString(raw["errorCode"])
-	}
-	if codeStr == "2001" || codeStr == "1001" {
-		slog.Warn("wyze KVS signaling returned expired token code", "mac", cleanMAC, "code", codeStr)
-		return nil, ErrTokenExpired
-	}
-	if codeStr != "" && codeStr != "0" && codeStr != "1" {
-		msg := anyToString(raw["msg"])
-		if msg == "" {
-			msg = anyToString(raw["description"])
+	if resp.StatusCode == http.StatusNotFound {
+		slog.Warn("wyze camera does not support KVS WebRTC signaling or channel inactive",
+			"mac", cleanMAC,
+			"http_status", resp.StatusCode,
+			"code", codeStr,
+			"detail", detail,
+		)
+		if detail != "" {
+			return nil, fmt.Errorf("%w: %s", ErrKVSNotSupported, detail)
 		}
+		return nil, ErrKVSNotSupported
+	}
+
+	if jsonErr != nil {
+		slog.Warn("wyze KVS signaling invalid JSON response", "mac", cleanMAC, "http_status", resp.StatusCode, "error", jsonErr)
+		return nil, fmt.Errorf("decode wyze KVS signaling (HTTP %d): %w", resp.StatusCode, jsonErr)
+	}
+
+	if codeStr != "" && codeStr != "0" && codeStr != "1" {
+		msg := detail
 		if msg == "" {
 			msg = codeStr
 		}
@@ -534,10 +581,7 @@ func (c *Client) GetKVSSignaling(ctx context.Context, accessToken, mac string) (
 		return nil, fmt.Errorf("wyze KVS signaling error %s: %s", codeStr, msg)
 	}
 	if resp.StatusCode >= 400 {
-		msg := anyToString(raw["msg"])
-		if msg == "" {
-			msg = anyToString(raw["description"])
-		}
+		msg := detail
 		if msg == "" {
 			msg = strings.TrimSpace(string(respBytes))
 		}
@@ -630,28 +674,44 @@ func anyToCodeString(v any) string {
 	}
 }
 
-// Refresh exchanges a Wyze refresh_token for a new access_token without hitting /api/user/login.
-func (c *Client) Refresh(ctx context.Context, refreshToken, apiID, apiKey string) (*LoginResult, error) {
-	if strings.TrimSpace(refreshToken) == "" {
+// Refresh exchanges a Wyze refresh_token for a new access_token via /app/user/refresh_token
+// without hitting the rate-limited /api/user/login endpoint.
+func (c *Client) Refresh(ctx context.Context, accessToken, refreshToken string) (*LoginResult, error) {
+	cleanRefresh := strings.TrimSpace(refreshToken)
+	if cleanRefresh == "" {
 		return nil, ErrTokenExpired
 	}
-	bodyBytes, err := json.Marshal(map[string]string{
-		"refresh_token": strings.TrimSpace(refreshToken),
-	})
+	payload := map[string]any{
+		"access_token":      strings.TrimSpace(accessToken),
+		"refresh_token":     cleanRefresh,
+		"app_name":          wyzeAppName,
+		"app_ver":           wyzeAppName + "___" + wyzeKVSAppVersion,
+		"app_version":       wyzeKVSAppVersion,
+		"phone_id":          wyzePhoneID,
+		"phone_system_type": 1,
+		"sc":                wyzeSC,
+		"sv":                wyzeRefreshSV,
+		"ts":                time.Now().UnixMilli(),
+	}
+	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 
-	url := strings.TrimRight(c.AuthBaseURL, "/") + "/api/user/refresh"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	baseURL := strings.TrimRight(c.APIBaseURL, "/")
+	if baseURL == "" {
+		baseURL = DefaultAPIBaseURL
+	}
+	endpoint := baseURL + "/app/user/refresh_token"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Keyid", strings.TrimSpace(apiID))
-	req.Header.Set("Apikey", strings.TrimSpace(apiKey))
-	req.Header.Set("User-Agent", "onvif-bridge/1.0")
+	req.Header.Set("User-Agent", wyzeKVSUserAgent)
+	req.Header.Set("Appversion", wyzeKVSAppVersion)
+	req.Header.Set("Env", "prod")
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -666,22 +726,118 @@ func (c *Client) Refresh(ctx context.Context, refreshToken, apiID, apiKey string
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, formatRateLimitError("refresh", resp, respBytes)
 	}
-
-	var parsed loginResponse
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return nil, fmt.Errorf("wyze refresh HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	if rlErr := checkPreemptiveRateLimit("refresh", resp); rlErr != nil && resp.StatusCode >= 400 {
+		return nil, rlErr
 	}
-	if resp.StatusCode >= 400 || parsed.AccessToken == "" {
+	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, ErrTokenExpired
 	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, fmt.Errorf("wyze refresh HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	codeStr := anyToCodeString(raw["code"])
+	if codeStr == "" {
+		codeStr = anyToCodeString(raw["errorCode"])
+	}
+	if codeStr == "2001" || codeStr == "1001" {
+		return nil, ErrTokenExpired
+	}
+	if codeStr != "" && codeStr != "1" && codeStr != "0" {
+		slog.Warn("wyze token refresh rejected", "http_status", resp.StatusCode, "code", codeStr, "msg", anyToString(raw["msg"]))
+		return nil, ErrTokenExpired
+	}
+
+	dataMap := raw
+	if nested, ok := raw["data"].(map[string]any); ok && nested != nil {
+		dataMap = nested
+	}
+	newAccess := anyToString(dataMap["access_token"])
+	newRefresh := anyToString(dataMap["refresh_token"])
+	newUserID := anyToString(dataMap["user_id"])
+	if resp.StatusCode >= 400 || newAccess == "" {
+		return nil, ErrTokenExpired
+	}
+	if newRefresh == "" {
+		newRefresh = cleanRefresh
+	}
 	return &LoginResult{
-		AccessToken:  parsed.AccessToken,
-		RefreshToken: parsed.RefreshToken,
-		UserID:       parsed.UserID,
+		AccessToken:  newAccess,
+		RefreshToken: newRefresh,
+		UserID:       newUserID,
 	}, nil
 }
 
+func parseRateLimitReset(resp *http.Response, now time.Time) time.Time {
+	if retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")); retryAfter != "" {
+		if secs, err := strconv.Atoi(retryAfter); err == nil && secs > 0 {
+			return clampResetAt(now.Add(time.Duration(secs)*time.Second), now)
+		}
+		if t, err := http.ParseTime(retryAfter); err == nil && t.After(now) {
+			return clampResetAt(t, now)
+		}
+	}
+	if resetBy := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset-By")); resetBy != "" {
+		layouts := []string{
+			"Mon Jan 2 15:04:05 MST 2006",
+			"Mon Jan 02 15:04:05 MST 2006",
+			time.UnixDate,
+			time.ANSIC,
+			time.RFC1123,
+			time.RFC3339,
+		}
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, resetBy); err == nil && t.After(now) {
+				return clampResetAt(t, now)
+			}
+		}
+	}
+	return now.Add(15 * time.Minute)
+}
+
+func clampResetAt(t, now time.Time) time.Time {
+	minReset := now.Add(30 * time.Second)
+	if t.Before(minReset) {
+		return minReset
+	}
+	return t
+}
+
+func checkPreemptiveRateLimit(op string, resp *http.Response) error {
+	remStr := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
+	if remStr == "" {
+		return nil
+	}
+	rem, err := strconv.Atoi(remStr)
+	if err != nil || rem > 2 {
+		return nil
+	}
+	now := time.Now().UTC()
+	resetAt := parseRateLimitReset(resp, now)
+	resetBy := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset-By"))
+	slog.Warn("wyze API rate limit remaining critically low; engaging preemptive cooldown",
+		"operation", op,
+		"remaining", rem,
+		"ratelimit_reset_by", resetBy,
+		"cooldown_until", resetAt.Format(time.RFC3339),
+	)
+	detail := fmt.Sprintf(" (X-RateLimit-Remaining: %d", rem)
+	if resetBy != "" {
+		detail += ", Reset-By: " + resetBy
+	}
+	detail += ")"
+	return &RateLimitError{
+		Operation: op,
+		ResetAt:   resetAt,
+		Message:   fmt.Sprintf("Wyze rate limit nearly exhausted%s; pausing requests until cooldown expires", detail),
+	}
+}
+
 func formatRateLimitError(op string, resp *http.Response, body []byte) error {
+	now := time.Now().UTC()
+	resetAt := parseRateLimitReset(resp, now)
 	retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
 	resetBy := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset-By"))
 	snippet := strings.TrimSpace(string(body))
@@ -693,6 +849,7 @@ func formatRateLimitError(op string, resp *http.Response, body []byte) error {
 		"operation", op,
 		"retry_after", retryAfter,
 		"ratelimit_reset_by", resetBy,
+		"cooldown_until", resetAt.Format(time.RFC3339),
 		"body", snippet,
 	)
 
@@ -707,5 +864,9 @@ func formatRateLimitError(op string, resp *http.Response, body []byte) error {
 	if len(hints) > 0 {
 		detail = " (" + strings.Join(hints, ", ") + ")"
 	}
-	return fmt.Errorf("Wyze rate-limited this IP/account (HTTP 429%s). Wait 15–30 minutes before retrying, ensure no VPN/proxy or other Wyze bridges are hammering login, and verify Key ID vs API Key are not swapped (or provide an existing Access Token under Advanced)", detail)
+	return &RateLimitError{
+		Operation: op,
+		ResetAt:   resetAt,
+		Message:   fmt.Sprintf("Wyze rate-limited this IP/account (HTTP 429%s). Wait 15–30 minutes before retrying, ensure no VPN/proxy or other Wyze bridges are hammering login, and verify Key ID vs API Key are not swapped (or provide an existing Access Token under Advanced)", detail),
+	}
 }
