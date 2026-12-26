@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testProjectUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -150,22 +151,25 @@ func TestAuthenticateAndDiscoverMock(t *testing.T) {
 		t.Fatalf("expected 2 streaming cameras (filtering out thermostat), got %d", len(cams))
 	}
 
-	// Doorbell (WebRTC)
+	// Doorbell (WebRTC -> native loopback hass:// session manager)
 	c0 := cams[0]
 	if c0.DeviceID != "AVPHwEuDoorbell1" || c0.Name != "Front Doorbell" || c0.Model != "Nest Doorbell" || c0.Width != 1600 || c0.Height != 1200 || !c0.Online {
 		t.Fatalf("unexpected doorbell metadata: %+v", c0)
+	}
+	if c0.Metadata["stream_backend"] != "native-nest-webrtc" {
+		t.Fatalf("expected native-nest-webrtc backend, got %+v", c0.Metadata)
 	}
 	u0, err := url.Parse(c0.MainStreamURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u0.Scheme != "nest" || u0.Query().Get("device_id") != "AVPHwEuDoorbell1" || u0.Query().Get("protocols") != "WEB_RTC" || u0.Query().Get("refresh_token") != "1//refresh-1" {
-		t.Fatalf("unexpected nest WebRTC stream URL: %s", c0.MainStreamURL)
+	if u0.Scheme != "hass" || u0.Host != "127.0.0.1:8080" || u0.Query().Get("entity_id") != "AVPHwEuDoorbell1" || u0.Query().Get("token") != LoopbackWSAuthToken {
+		t.Fatalf("unexpected native nest WebRTC stream URL: %s", c0.MainStreamURL)
 	}
 
 	// Legacy camera (RTSP, empty customName -> Room + Model fallback, offline)
 	c1 := cams[1]
-	if c1.Name != "Living Room Nest Camera" || c1.Online || c1.Metadata["protocol"] != "RTSP" {
+	if c1.Name != "Living Room Nest Camera" || c1.Online || c1.Metadata["protocol"] != "RTSP" || c1.Metadata["stream_backend"] != "go2rtc-nest" {
 		t.Fatalf("unexpected second camera metadata: %+v", c1)
 	}
 	if !strings.Contains(c1.MainStreamURL, "protocols=RTSP") || !strings.Contains(c1.MainStreamURL, "device_id=AVPHwEuIndoor2") {
@@ -316,7 +320,115 @@ func TestProbeDeviceSuccessAndInvalidGrantHint(t *testing.T) {
 
 	failInvalidGrant.Store(true)
 	resErr, updatedErr := prov.ProbeDevice(context.Background(), creds, tokens, "AVPHwEuDoorbell1")
-	if updatedErr || resErr.OAuthOK || !strings.Contains(resErr.OAuthError, "invalid_grant") || !strings.Contains(resErr.OAuthHint, "Testing") {
+	if updatedErr || resErr.OAuthOK || !strings.Contains(resErr.OAuthError, "invalid_grant") || !strings.Contains(resErr.OAuthError, "In production") || !strings.Contains(resErr.OAuthHint, "Testing") {
 		t.Fatalf("expected invalid_grant OAuthHint, got updated=%v res=%+v", updatedErr, resErr)
 	}
+}
+
+func TestSDMWebRTCCommandsAndOmittedResolution(t *testing.T) {
+	var seenCommands []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/enterprises/" + testProjectUUID + "/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []map[string]any{
+					{
+						"name": "enterprises/" + testProjectUUID + "/devices/DB_NO_RES",
+						"type": "sdm.devices.types.DOORBELL",
+						"traits": map[string]any{
+							"sdm.devices.traits.Info": map[string]any{"customName": "Wired Doorbell"},
+							"sdm.devices.traits.CameraLiveStream": map[string]any{
+								"supportedProtocols": []string{"WEB_RTC"},
+							},
+						},
+					},
+				},
+			})
+		case "/v1/enterprises/" + testProjectUUID + "/devices/DB_NO_RES:executeCommand":
+			var body struct {
+				Command string         `json:"command"`
+				Params  map[string]any `json:"params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			seenCommands = append(seenCommands, body.Command)
+			if r.Header.Get("Authorization") == "Bearer expired" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch body.Command {
+			case "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream":
+				if body.Params["offerSdp"] != "v=0\r\noffer" {
+					t.Fatalf("unexpected offerSdp: %v", body.Params["offerSdp"])
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": map[string]any{
+						"answerSdp":      "v=0\r\nanswer",
+						"mediaSessionId": "sess-1",
+						"expiresAt":      "2030-01-01T00:05:00Z",
+					},
+				})
+			case "sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream":
+				if body.Params["mediaSessionId"] != "sess-1" {
+					t.Fatalf("unexpected mediaSessionId: %v", body.Params["mediaSessionId"])
+				}
+				// Omit mediaSessionId to verify fallback preserves sess-1.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": map[string]any{
+						"expiresAt": "2030-01-01T00:10:00Z",
+					},
+				})
+			case "sdm.devices.commands.CameraLiveStream.StopWebRtcStream":
+				if body.Params["mediaSessionId"] != "sess-1" {
+					t.Fatalf("unexpected stop mediaSessionId: %v", body.Params["mediaSessionId"])
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{})
+			default:
+				t.Fatalf("unexpected command: %s", body.Command)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	client.SDMBaseURL = srv.URL
+
+	devs, err := client.ListCameras(context.Background(), "tok", testProjectUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devs) != 1 || devs[0].Width != 0 || devs[0].Height != 0 || devs[0].HasExplicitResolution {
+		t.Fatalf("expected omitted maxVideoResolution to keep Width=0 Height=0, got %+v", devs)
+	}
+
+	if _, err := client.GenerateWebRTCStream(context.Background(), "expired", testProjectUUID, "DB_NO_RES", "v=0\r\noffer"); err != ErrTokenExpired {
+		t.Fatalf("expected ErrTokenExpired on 401, got %v", err)
+	}
+
+	gen, err := client.GenerateWebRTCStream(context.Background(), "tok", testProjectUUID, "DB_NO_RES", "v=0\r\noffer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen.AnswerSDP != "v=0\r\nanswer" || gen.MediaSessionID != "sess-1" || gen.ExpiresAt.Year() != 2030 {
+		t.Fatalf("unexpected GenerateWebRTCStream result: %+v", gen)
+	}
+
+	ext, err := client.ExtendWebRTCStream(context.Background(), "tok", testProjectUUID, "DB_NO_RES", gen.MediaSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext.MediaSessionID != "sess-1" || ext.ExpiresAt.Minute() != 10 {
+		t.Fatalf("unexpected ExtendWebRTCStream result: %+v", ext)
+	}
+
+	if err := client.StopWebRTCStream(context.Background(), "tok", testProjectUUID, "DB_NO_RES", ext.MediaSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenCommands) != 4 {
+		t.Fatalf("expected 4 commands executed, got %v", seenCommands)
+	}
+	_ = time.Second
 }

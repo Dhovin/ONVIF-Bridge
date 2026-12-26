@@ -7,26 +7,76 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/onvif-bridge/onvif-bridge/internal/config"
 	"github.com/onvif-bridge/onvif-bridge/internal/provider"
 )
 
-// Provider implements provider.Provider for Google Nest / Google Home cameras via SDM API.
+// LoopbackWSAuthToken authenticates go2rtc's pkg/hass WebRTC client against
+// ONVIF Bridge's loopback-only /api/websocket endpoint.
+const LoopbackWSAuthToken = "onvif-bridge"
+
+// Provider implements provider.Provider for Google Nest / Google Home cameras via SDM API
+// and manages independent per-camera WebRTC sessions with continuous ExtendWebRtcStream renewal.
 type Provider struct {
-	client *Client
+	client       *Client
+	localWebPort int
+	sessions     *sessionManager
 }
 
-// NewProvider returns a Google Nest provider using the default SDM OAuth & API client.
+// NewProvider returns a Google Nest provider using default SDM endpoints and loopback port 8080.
 func NewProvider() *Provider {
-	return &Provider{client: NewClient()}
+	return NewProviderWithPort(8080)
+}
+
+// NewProviderWithPort returns a Google Nest provider pointing WebRTC signaling URLs at localWebPort.
+func NewProviderWithPort(localWebPort int) *Provider {
+	if localWebPort <= 0 {
+		localWebPort = 8080
+	}
+	c := NewClient()
+	return &Provider{
+		client:       c,
+		localWebPort: localWebPort,
+		sessions:     newSessionManager(c),
+	}
 }
 
 // NewProviderWithClient returns a Google Nest provider backed by a custom Client (useful for testing).
 func NewProviderWithClient(c *Client) *Provider {
-	return &Provider{client: c}
+	return &Provider{
+		client:       c,
+		localWebPort: 8080,
+		sessions:     newSessionManager(c),
+	}
 }
 
 func (p *Provider) Type() string        { return "nest" }
 func (p *Provider) DisplayName() string { return "Google Nest" }
+
+// LocalWebPort returns the loopback port used for native Nest WebRTC signaling.
+func (p *Provider) LocalWebPort() int {
+	if p.localWebPort <= 0 {
+		return 8080
+	}
+	return p.localWebPort
+}
+
+// SetStreamActivityChecker registers a callback returning true while a device's stream should stay alive.
+func (p *Provider) SetStreamActivityChecker(fn func(deviceID string) bool) {
+	p.sessions.setActivityChecker(fn)
+}
+
+// NativeWebRTCStreamURL returns the loopback hass:// URL that makes go2rtc use
+// pkg/hass (audio + video + SCTP app data channel) through ONVIF Bridge's session manager.
+func NativeWebRTCStreamURL(localWebPort int, deviceID string) string {
+	if localWebPort <= 0 {
+		localWebPort = 8080
+	}
+	q := url.Values{}
+	q.Set("entity_id", strings.TrimSpace(deviceID))
+	q.Set("token", LoopbackWSAuthToken)
+	return fmt.Sprintf("hass://127.0.0.1:%d?%s", localWebPort, q.Encode())
+}
 
 // Authenticate validates Google Device Access credentials and exchanges an auth code for a
 // refresh_token (or verifies an existing refresh_token).
@@ -75,7 +125,10 @@ func (p *Provider) Authenticate(ctx context.Context, creds map[string]string, _ 
 	}, nil, nil
 }
 
-// Discover lists Google Nest cameras from the SDM API and builds go2rtc nest: stream URIs.
+// Discover lists Google Nest cameras from the SDM API.
+// WebRTC cameras use ONVIF Bridge's native per-camera session manager (hass:// loopback)
+// so multiple cameras renew independently and continuously without go2rtc's shared-API bug.
+// Legacy RTSP-only cameras fall back to go2rtc's nest:? producer.
 func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens map[string]string) ([]provider.DiscoveredCamera, error) {
 	projectID := StripWhitespace(creds["project_id"])
 	clientID := StripWhitespace(creds["client_id"])
@@ -129,32 +182,69 @@ func (p *Provider) Discover(ctx context.Context, creds map[string]string, tokens
 
 	out := make([]provider.DiscoveredCamera, 0, len(devices))
 	for _, d := range devices {
-		out = append(out, provider.DiscoveredCamera{
-			DeviceID:     d.DeviceID,
-			Name:         d.DisplayName,
-			Manufacturer: "Google Nest",
-			Model:        d.Model,
-			MainStreamURL: buildNestStreamURL(
+		streamURL := NativeWebRTCStreamURL(p.LocalWebPort(), d.DeviceID)
+		backend := "native-nest-webrtc"
+		if strings.EqualFold(d.PreferredProtocol, "RTSP") {
+			streamURL = buildNestStreamURL(
 				clientID,
 				clientSecret,
 				projectID,
 				refreshTok,
 				d.DeviceID,
 				d.PreferredProtocol,
-			),
-			SubStreamURL: "",
-			Width:        d.Width,
-			Height:       d.Height,
-			Online:       d.Online,
+			)
+			backend = "go2rtc-nest"
+		}
+		out = append(out, provider.DiscoveredCamera{
+			DeviceID:      d.DeviceID,
+			Name:          d.DisplayName,
+			Manufacturer:  "Google Nest",
+			Model:         d.Model,
+			MainStreamURL: streamURL,
+			SubStreamURL:  "",
+			Width:         d.Width,
+			Height:        d.Height,
+			Online:        d.Online,
 			Metadata: map[string]string{
 				"device_type":    d.Type,
 				"protocol":       d.PreferredProtocol,
 				"room":           d.RoomName,
-				"stream_backend": "go2rtc-nest",
+				"stream_backend": backend,
 			},
 		})
 	}
 	return out, nil
+}
+
+// MigrateLegacyCamera upgrades existing WebRTC Nest cameras from go2rtc's nest:? URL
+// (or an outdated loopback port) to the native per-camera hass:// loopback session manager.
+func MigrateLegacyCamera(cam config.Camera, localWebPort int) (config.Camera, bool) {
+	if cam.Provider != "nest" {
+		return cam, false
+	}
+	if strings.EqualFold(cam.Metadata["protocol"], "RTSP") || strings.Contains(strings.ToUpper(cam.MainStreamURL), "PROTOCOLS=RTSP") {
+		return cam, false
+	}
+	devID := strings.TrimSpace(cam.ProviderDeviceID)
+	if devID == "" {
+		return cam, false
+	}
+	wantURL := NativeWebRTCStreamURL(localWebPort, devID)
+	changed := false
+	if cam.MainStreamURL != wantURL {
+		if strings.HasPrefix(cam.MainStreamURL, "nest:") || strings.HasPrefix(cam.MainStreamURL, "hass://127.0.0.1:") {
+			cam.MainStreamURL = wantURL
+			changed = true
+		}
+	}
+	if cam.Metadata == nil {
+		cam.Metadata = make(map[string]string)
+	}
+	if cam.MainStreamURL == wantURL && cam.Metadata["stream_backend"] != "native-nest-webrtc" {
+		cam.Metadata["stream_backend"] = "native-nest-webrtc"
+		changed = true
+	}
+	return cam, changed
 }
 
 // ProbeResult summarizes live OAuth and SDM device diagnostics for a Google Nest camera.
@@ -190,7 +280,7 @@ func (p *Provider) ProbeDevice(ctx context.Context, creds, tokens map[string]str
 	if err != nil {
 		res.OAuthError = err.Error()
 		if strings.Contains(strings.ToLower(err.Error()), "invalid_grant") {
-			res.OAuthHint = "Google revoked the refresh token. If your Google Cloud OAuth consent screen is in 'Testing' mode, refresh tokens expire every 7 days — publish the app to 'Production' in Google Cloud Console and reconnect the Nest account."
+			res.OAuthHint = "Google revoked the refresh token. If your Google Cloud OAuth consent screen is in 'Testing' mode, refresh tokens expire every 7 days — publish the app to 'Production' in Google Cloud Console and click Re-authorize on the Google Nest account."
 		}
 		return res, false
 	}
@@ -207,6 +297,7 @@ func (p *Provider) ProbeDevice(ctx context.Context, creds, tokens map[string]str
 			tokensUpdated = true
 		}
 	}
+	p.sessions.cacheToken(accountTokenKey(projectID, clientID), tokRes.AccessToken, tokRes.RefreshToken, tokRes.ExpiresIn)
 
 	devices, err := p.client.ListCameras(ctx, tokRes.AccessToken, projectID)
 	if err != nil {

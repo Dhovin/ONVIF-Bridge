@@ -383,7 +383,8 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			} else if strings.HasPrefix(cam.SubStreamURL, "wyze://") {
 				cam.SubStreamURL = ""
 			}
-			if d.Width > 0 && d.Height > 0 {
+			prevCustomDims := cam.Metadata["custom_dimensions"]
+			if d.Width > 0 && d.Height > 0 && prevCustomDims != "true" {
 				cam.Width = d.Width
 				cam.Height = d.Height
 				cam.SubWidth, cam.SubHeight = ProportionalSubDimensions(d.Width, d.Height)
@@ -403,6 +404,12 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 					cam.Metadata = make(map[string]string)
 				}
 				cam.Metadata["nest_keepalive_migrated"] = prevKeepAliveMigrated
+			}
+			if prevCustomDims != "" {
+				if cam.Metadata == nil {
+					cam.Metadata = make(map[string]string)
+				}
+				cam.Metadata["custom_dimensions"] = prevCustomDims
 			}
 			s.state.Cameras[existingIdx] = cam
 			results = append(results, cloneCamera(cam))

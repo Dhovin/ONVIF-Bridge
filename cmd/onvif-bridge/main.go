@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -44,7 +45,7 @@ func main() {
 	}
 
 	migrateLegacyWyzeCameras(st, boot.WebPort, logger)
-	migrateNestCameras(st, logger)
+	migrateNestCameras(st, boot.WebPort, logger)
 
 	logger.Info("ONVIF Bridge starting",
 		"accounts", len(st.ListAccounts()),
@@ -55,27 +56,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	nestProv := nest.NewProviderWithPort(boot.WebPort)
+	reg := provider.NewRegistry()
+	reg.Register(wyze.NewProviderWithPort(boot.WebPort))
+	reg.Register(nestProv)
+	reg.Register(rtsp.NewProvider())
+
 	g2rMgr := go2rtc.NewManager(boot, logger)
 	g2rMgr.SetOutputWriters(
 		logMgr.SubprocessWriter("go2rtc", os.Stdout),
 		logMgr.SubprocessWriter("go2rtc", os.Stderr),
 	)
-	if err := g2rMgr.Start(ctx, st.Snapshot()); err != nil {
-		logger.Error("failed to start go2rtc", "error", err)
-		os.Exit(1)
-	}
-
-	reg := provider.NewRegistry()
-	reg.Register(wyze.NewProviderWithPort(boot.WebPort))
-	reg.Register(nest.NewProvider())
-	reg.Register(rtsp.NewProvider())
 
 	netMgr := netmgr.NewManager(logger)
 	onvifMgr := onvif.NewManager(st, g2rMgr, netMgr, logger)
-	if err := onvifMgr.Start(ctx); err != nil {
-		logger.Error("failed to start ONVIF manager", "error", err)
-		os.Exit(1)
-	}
 
 	webSrv := web.NewServer(st, g2rMgr, reg, onvifMgr, logger)
 	webSrv.SetLogManager(logMgr)
@@ -85,17 +79,34 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	// Bind the loopback signaling/Web UI listener BEFORE starting go2rtc or ONVIF keep-alive
+	// so /api/websocket (Nest) and /api/wyze/signaling/{mac} are ready on the first request.
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", boot.WebPort))
+	if err != nil {
+		logger.Error("failed to bind web server port", "port", boot.WebPort, "error", err)
+		os.Exit(1)
+	}
 	go func() {
 		logger.Info("ONVIF Bridge Web UI listening",
 			"port", boot.WebPort,
 			"advertise_ip", st.Settings().AdvertiseIP,
 			"network_mode", st.Settings().NetworkMode,
 		)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			logger.Error("web server failed", "error", err)
 			stop()
 		}
 	}()
+
+	if err := g2rMgr.Start(ctx, st.Snapshot()); err != nil {
+		logger.Error("failed to start go2rtc", "error", err)
+		os.Exit(1)
+	}
+
+	if err := onvifMgr.Start(ctx); err != nil {
+		logger.Error("failed to start ONVIF manager", "error", err)
+		os.Exit(1)
+	}
 
 	<-ctx.Done()
 	logger.Info("shutting down ONVIF Bridge...")
@@ -104,6 +115,7 @@ func main() {
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	onvifMgr.Stop()
+	nestProv.StopAllStreams(shutdownCtx)
 	netMgr.ReleaseAll()
 }
 
@@ -131,19 +143,21 @@ func migrateLegacyWyzeCameras(st *store.Store, webPort int, logger *slog.Logger)
 	}
 }
 
-func migrateNestCameras(st *store.Store, logger *slog.Logger) {
+func migrateNestCameras(st *store.Store, webPort int, logger *slog.Logger) {
 	for _, cam := range st.ListCameras() {
 		if cam.Provider != "nest" {
 			continue
 		}
-		needsTranscode := cam.CodecMode == config.CodecPassthrough &&
-			(cam.Metadata == nil || cam.Metadata["nest_transcode_migrated"] != "true")
-		needsKeepAlive := !cam.KeepAlive &&
-			(cam.Metadata == nil || cam.Metadata["nest_keepalive_migrated"] != "true")
-		if !needsTranscode && !needsKeepAlive {
+		updatedCam, backendChanged := nest.MigrateLegacyCamera(cam, webPort)
+		needsTranscode := updatedCam.CodecMode == config.CodecPassthrough &&
+			(updatedCam.Metadata == nil || updatedCam.Metadata["nest_transcode_migrated"] != "true")
+		needsKeepAlive := !updatedCam.KeepAlive &&
+			(updatedCam.Metadata == nil || updatedCam.Metadata["nest_keepalive_migrated"] != "true")
+		if !backendChanged && !needsTranscode && !needsKeepAlive {
 			continue
 		}
 		if _, err := st.UpdateCamera(cam.ID, func(c *config.Camera) error {
+			*c = updatedCam
 			if c.Metadata == nil {
 				c.Metadata = make(map[string]string)
 			}
@@ -161,8 +175,9 @@ func migrateNestCameras(st *store.Store, logger *slog.Logger) {
 			continue
 		}
 		logger.Info("migrated Google Nest camera settings",
-			"camera", cam.Name,
-			"model", cam.Model,
+			"camera", updatedCam.Name,
+			"model", updatedCam.Model,
+			"backend_migrated", backendChanged,
 			"transcode_migrated", needsTranscode,
 			"keepalive_migrated", needsKeepAlive,
 		)

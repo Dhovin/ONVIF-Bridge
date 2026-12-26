@@ -54,6 +54,13 @@ func NewServer(
 		logger:    logger,
 		mux:       http.NewServeMux(),
 	}
+	if reg != nil {
+		if prov, err := reg.Get("nest"); err == nil {
+			if nsm, ok := prov.(nestSessionManager); ok {
+				nsm.SetStreamActivityChecker(s.isNestDeviceActive)
+			}
+		}
+	}
 	s.routes()
 	return s
 }
@@ -82,6 +89,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/accounts/{id}/stream-mode", s.handleAccountStreamMode)
 	s.mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
 	s.mux.HandleFunc("GET /api/wyze/signaling/{mac}", s.handleWyzeSignaling)
+	s.mux.HandleFunc("GET /api/websocket", s.handleNestWebSocket)
 
 	s.mux.HandleFunc("GET /api/cameras", s.handleListCameras)
 	s.mux.HandleFunc("POST /api/cameras", s.handleCreateCamera)
@@ -204,14 +212,18 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 type accountDTO struct {
-	ID         string `json:"id"`
-	Provider   string `json:"provider"`
-	Name       string `json:"name"`
-	Email      string `json:"email,omitempty"`
-	LastSync   string `json:"last_sync,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
-	HasSession bool   `json:"has_session"`
-	StreamMode string `json:"stream_mode,omitempty"`
+	ID              string `json:"id"`
+	Provider        string `json:"provider"`
+	Name            string `json:"name"`
+	Email           string `json:"email,omitempty"`
+	LastSync        string `json:"last_sync,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	HasSession      bool   `json:"has_session"`
+	StreamMode      string `json:"stream_mode,omitempty"`
+	ProjectID       string `json:"project_id,omitempty"`
+	ClientID        string `json:"client_id,omitempty"`
+	RedirectURI     string `json:"redirect_uri,omitempty"`
+	HasClientSecret bool   `json:"has_client_secret,omitempty"`
 }
 
 func toAccountDTO(a config.Account) accountDTO {
@@ -229,7 +241,7 @@ func toAccountDTO(a config.Account) accountDTO {
 			streamMode = "kvs"
 		}
 	}
-	return accountDTO{
+	dto := accountDTO{
 		ID:         a.ID,
 		Provider:   a.Provider,
 		Name:       a.Name,
@@ -239,6 +251,13 @@ func toAccountDTO(a config.Account) accountDTO {
 		HasSession: a.Tokens["access_token"] != "",
 		StreamMode: streamMode,
 	}
+	if a.Provider == "nest" {
+		dto.ProjectID = a.Credentials["project_id"]
+		dto.ClientID = a.Credentials["client_id"]
+		dto.RedirectURI = a.Credentials["redirect_uri"]
+		dto.HasClientSecret = strings.TrimSpace(a.Credentials["client_secret"]) != ""
+	}
+	return dto
 }
 
 func sanitizeCameraForAPI(cam config.Camera) config.Camera {
@@ -275,6 +294,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 }
 
 type createAccountReq struct {
+	AccountID   string            `json:"account_id,omitempty"`
 	Provider    string            `json:"provider"`
 	Name        string            `json:"name"`
 	Credentials map[string]string `json:"credentials"`
@@ -290,10 +310,69 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	if req.Provider == "" {
 		req.Provider = "wyze"
 	}
+	if req.Credentials == nil {
+		req.Credentials = map[string]string{}
+	}
 	prov, err := s.providers.Get(req.Provider)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+
+	// Reuse existing account ID on re-authorization so we update in place instead of duplicating.
+	var existing *config.Account
+	if id := strings.TrimSpace(req.AccountID); id != "" {
+		if found, getErr := s.store.GetAccount(id); getErr == nil && found.Provider == req.Provider {
+			cp := found
+			existing = &cp
+		}
+	}
+	if existing == nil {
+		for _, cand := range s.store.ListAccounts() {
+			if cand.Provider != req.Provider {
+				continue
+			}
+			if req.Provider == "nest" {
+				reqProj := nest.StripWhitespace(req.Credentials["project_id"])
+				if reqProj != "" && strings.EqualFold(nest.StripWhitespace(cand.Credentials["project_id"]), reqProj) {
+					cp := cand
+					existing = &cp
+					break
+				}
+			} else if req.Provider == "wyze" {
+				reqEmail := strings.TrimSpace(req.Credentials["email"])
+				if reqEmail != "" && strings.EqualFold(strings.TrimSpace(cand.Credentials["email"]), reqEmail) {
+					cp := cand
+					existing = &cp
+					break
+				}
+			}
+		}
+	}
+
+	if existing != nil && req.Provider == "nest" {
+		if strings.TrimSpace(req.Credentials["client_secret"]) == "" && strings.TrimSpace(existing.Credentials["client_secret"]) != "" {
+			req.Credentials["client_secret"] = existing.Credentials["client_secret"]
+		}
+		if strings.TrimSpace(req.Credentials["client_id"]) == "" && strings.TrimSpace(existing.Credentials["client_id"]) != "" {
+			req.Credentials["client_id"] = existing.Credentials["client_id"]
+		}
+		if strings.TrimSpace(req.Credentials["project_id"]) == "" && strings.TrimSpace(existing.Credentials["project_id"]) != "" {
+			req.Credentials["project_id"] = existing.Credentials["project_id"]
+		}
+		if strings.TrimSpace(req.Credentials["redirect_uri"]) == "" && strings.TrimSpace(existing.Credentials["redirect_uri"]) != "" {
+			req.Credentials["redirect_uri"] = existing.Credentials["redirect_uri"]
+		}
+	}
+
+	accountID := uuid.NewString()
+	statusCode := http.StatusCreated
+	if existing != nil {
+		accountID = existing.ID
+		statusCode = http.StatusOK
+		if req.Name == "" {
+			req.Name = existing.Name
+		}
 	}
 
 	if req.Name == "" {
@@ -304,7 +383,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc := config.Account{
-		ID:          uuid.NewString(),
+		ID:          accountID,
 		Provider:    req.Provider,
 		Name:        req.Name,
 		Credentials: req.Credentials,
@@ -335,6 +414,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc.Tokens = tokens
+	acc.LastError = ""
 	saved, err := s.store.UpsertAccount(acc)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -354,7 +434,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	saved, _ = s.store.GetAccount(saved.ID)
-	writeJSON(w, http.StatusCreated, map[string]any{
+	writeJSON(w, statusCode, map[string]any{
 		"account": toAccountDTO(saved),
 		"cameras": sanitizeCamerasForAPI(syncedCams),
 	})
@@ -612,6 +692,240 @@ type signalingCacheInvalidator interface {
 
 type nestProber interface {
 	ProbeDevice(ctx context.Context, creds, tokens map[string]string, deviceID string) (*nest.ProbeResult, bool)
+}
+
+type nestSessionManager interface {
+	SetStreamActivityChecker(fn func(deviceID string) bool)
+	StartWebRTCStream(ctx context.Context, creds, tokens map[string]string, deviceID, offerSDP string) (string, bool, error)
+	SessionStatus(deviceID string) (nest.SessionStatus, bool)
+	StopDeviceStream(ctx context.Context, deviceID string)
+}
+
+func (s *Server) getNestSessionManager() nestSessionManager {
+	if s.providers == nil {
+		return nil
+	}
+	prov, err := s.providers.Get("nest")
+	if err != nil {
+		return nil
+	}
+	nsm, ok := prov.(nestSessionManager)
+	if !ok {
+		return nil
+	}
+	return nsm
+}
+
+func (s *Server) isNestDeviceActive(deviceID string) bool {
+	targetID := strings.TrimSpace(deviceID)
+	var cam *config.Camera
+	for _, c := range s.store.ListCameras() {
+		if c.Provider == "nest" && strings.EqualFold(strings.TrimSpace(c.ProviderDeviceID), targetID) {
+			cp := c
+			cam = &cp
+			break
+		}
+	}
+	if cam == nil || !cam.Enabled {
+		return false
+	}
+	if s.go2rtc == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	statusMap, err := s.go2rtc.Client().ListStreamStatus(ctx)
+	if err != nil {
+		// If go2rtc API is briefly unreachable, assume active to avoid tearing down a healthy session.
+		return true
+	}
+	if raw, ok := statusMap[cam.Slug+"_main_raw"]; ok && len(raw.Producers) > 0 {
+		return true
+	}
+	if main, ok := statusMap[cam.Slug+"_main"]; ok && len(main.Producers) > 0 {
+		return true
+	}
+	return false
+}
+
+func isLoopbackRequest(r *http.Request) bool {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Server) findNestCameraAndAccount(deviceID string) (config.Camera, config.Account, bool, bool) {
+	targetID := strings.TrimSpace(deviceID)
+	for _, c := range s.store.ListCameras() {
+		if c.Provider == "nest" && strings.EqualFold(strings.TrimSpace(c.ProviderDeviceID), targetID) {
+			acc, ok := s.findAccountForCamera(c, "nest")
+			return c, acc, true, ok
+		}
+	}
+	return config.Camera{}, config.Account{}, false, false
+}
+
+func (s *Server) handleNestWebSocket(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRequest(r) {
+		writeErr(w, http.StatusForbidden, "loopback access only")
+		return
+	}
+
+	ws, err := upgradeWebSocket(w, r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "websocket upgrade failed: "+err.Error())
+		return
+	}
+	defer ws.Close()
+
+	if err := ws.WriteJSON(map[string]any{"type": "auth_required"}, 5*time.Second); err != nil {
+		return
+	}
+
+	var authMsg struct {
+		Type        string `json:"type"`
+		AccessToken string `json:"access_token"`
+	}
+	if err := ws.ReadJSON(&authMsg, 10*time.Second); err != nil {
+		return
+	}
+	if authMsg.Type != "auth" || authMsg.AccessToken != nest.LoopbackWSAuthToken {
+		_ = ws.WriteJSON(map[string]any{
+			"type":    "auth_invalid",
+			"message": "invalid loopback token",
+		}, 5*time.Second)
+		return
+	}
+	if err := ws.WriteJSON(map[string]any{"type": "auth_ok"}, 5*time.Second); err != nil {
+		return
+	}
+
+	for {
+		var msg struct {
+			ID       int    `json:"id"`
+			Type     string `json:"type"`
+			EntityID string `json:"entity_id"`
+			Offer    string `json:"offer"`
+		}
+		if err := ws.ReadJSON(&msg, 60*time.Second); err != nil {
+			return
+		}
+
+		if msg.Type != "camera/web_rtc_offer" {
+			_ = ws.WriteJSON(map[string]any{
+				"id":      msg.ID,
+				"type":    "result",
+				"success": false,
+				"error": map[string]string{
+					"code":    "unsupported_type",
+					"message": "unsupported websocket command: " + msg.Type,
+				},
+			}, 5*time.Second)
+			continue
+		}
+
+		nsm := s.getNestSessionManager()
+		if nsm == nil {
+			_ = ws.WriteJSON(map[string]any{
+				"id":      msg.ID,
+				"type":    "result",
+				"success": false,
+				"error": map[string]string{
+					"code":    "provider_unavailable",
+					"message": "google nest provider does not support native WebRTC sessions",
+				},
+			}, 5*time.Second)
+			continue
+		}
+
+		cam, acc, foundCam, foundAcc := s.findNestCameraAndAccount(msg.EntityID)
+		if !foundCam {
+			_ = ws.WriteJSON(map[string]any{
+				"id":      msg.ID,
+				"type":    "result",
+				"success": false,
+				"error": map[string]string{
+					"code":    "camera_not_found",
+					"message": "google nest camera not found for entity_id",
+				},
+			}, 5*time.Second)
+			continue
+		}
+		if !foundAcc {
+			_ = ws.WriteJSON(map[string]any{
+				"id":      msg.ID,
+				"type":    "result",
+				"success": false,
+				"error": map[string]string{
+					"code":    "account_not_found",
+					"message": "google nest account not found for camera " + cam.Name,
+				},
+			}, 5*time.Second)
+			continue
+		}
+
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		answerSDP, updated, serr := nsm.StartWebRTCStream(ctx, acc.Credentials, acc.Tokens, cam.ProviderDeviceID, msg.Offer)
+		cancel()
+
+		shouldSave := updated
+		if serr == nil && acc.LastError != "" {
+			acc.LastError = ""
+			shouldSave = true
+		} else if serr != nil {
+			acc.LastError = serr.Error()
+			shouldSave = true
+		}
+		if shouldSave {
+			if _, saveErr := s.store.UpsertAccount(acc); saveErr != nil && s.logger != nil {
+				s.logger.Warn("failed to persist updated nest account state", "account_id", acc.ID, "error", saveErr)
+			}
+		}
+
+		if serr != nil {
+			if s.logger != nil {
+				s.logger.Warn("nest WebRTC signaling failed",
+					"camera", cam.Name,
+					"elapsed_ms", time.Since(start).Milliseconds(),
+					"error", serr,
+				)
+			}
+			_ = ws.WriteJSON(map[string]any{
+				"id":      msg.ID,
+				"type":    "result",
+				"success": false,
+				"error": map[string]string{
+					"code":    "nest_webrtc_failed",
+					"message": serr.Error(),
+				},
+			}, 5*time.Second)
+			continue
+		}
+
+		if s.logger != nil {
+			s.logger.Info("served nest WebRTC answer for go2rtc",
+				"camera", cam.Name,
+				"tokens_updated", updated,
+				"elapsed_ms", time.Since(start).Milliseconds(),
+			)
+		}
+		_ = ws.WriteJSON(map[string]any{
+			"id":      msg.ID,
+			"type":    "result",
+			"success": true,
+			"result": map[string]string{
+				"answer": answerSDP,
+			},
+		}, 5*time.Second)
+	}
 }
 
 func (s *Server) findAccountForCamera(cam config.Camera, providerType string) (config.Account, bool) {
@@ -885,6 +1199,12 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		if dimsChanged && !subExplicit && strings.TrimSpace(c.SubStreamURL) == "" {
 			c.SubWidth, c.SubHeight = store.ProportionalSubDimensions(c.Width, c.Height)
 		}
+		if dimsChanged {
+			if c.Metadata == nil {
+				c.Metadata = make(map[string]string)
+			}
+			c.Metadata["custom_dimensions"] = "true"
+		}
 		if v, ok := patch["fps"].(float64); ok && int(v) > 0 {
 			c.FPS = int(v)
 		}
@@ -898,12 +1218,18 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if updated.Provider == "nest" && !updated.Enabled {
+		if nsm := s.getNestSessionManager(); nsm != nil {
+			go nsm.StopDeviceStream(context.Background(), updated.ProviderDeviceID)
+		}
+	}
 	_ = s.onvifMgr.Reconcile(r.Context())
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, sanitizeCameraForAPI(updated))
 }
 
 func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	cam, getErr := s.store.GetCamera(id)
 	if err := s.store.DeleteCamera(id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "camera not found")
@@ -911,6 +1237,11 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if getErr == nil && cam.Provider == "nest" {
+		if nsm := s.getNestSessionManager(); nsm != nil {
+			go nsm.StopDeviceStream(context.Background(), cam.ProviderDeviceID)
+		}
 	}
 	_ = s.onvifMgr.Reconcile(r.Context())
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -1100,7 +1431,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		}
 		ka := s.onvifMgr.KeepAliveStatus(c.ID)
 		extMainConsumers := countExternalConsumers(mainStat.Consumers)
-		camsOut = append(camsOut, map[string]any{
+		camDiag := map[string]any{
 			"id":                      c.ID,
 			"slug":                    c.Slug,
 			"name":                    c.Name,
@@ -1136,7 +1467,15 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"main_bytes_recv":         mainBytesRecv,
 			"active_medias":           medias,
 			"last_snapshot_error":     s.go2rtc.Client().LastSnapshotError(mainName),
-		})
+		}
+		if c.Provider == "nest" {
+			if nsm := s.getNestSessionManager(); nsm != nil {
+				if sess, ok := nsm.SessionStatus(c.ProviderDeviceID); ok {
+					camDiag["nest_session"] = sess
+				}
+			}
+		}
+		camsOut = append(camsOut, camDiag)
 	}
 
 	debugMode := settings.DebugMode
@@ -1298,6 +1637,11 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 				"max_resolution":      nRes.MaxResolution,
 				"tokens_refreshed":    updated,
 				"probe_elapsed_ms":    time.Since(nestStart).Milliseconds(),
+			}
+		}
+		if nsm := s.getNestSessionManager(); nsm != nil {
+			if sess, ok := nsm.SessionStatus(cam.ProviderDeviceID); ok {
+				out["nest_session"] = sess
 			}
 		}
 	}

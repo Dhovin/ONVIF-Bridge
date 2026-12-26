@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 let camerasCache = [];
+let accountsCache = [];
 
 function toast(msg, isErr = false) {
   const el = $("toast");
@@ -53,6 +54,7 @@ async function refreshAll() {
       api("/api/accounts"),
     ]);
     camerasCache = cams;
+    accountsCache = accs;
     renderStatus(status, cams);
     renderCameras(cams);
     renderAccounts(accs);
@@ -202,6 +204,10 @@ function renderAccounts(accs) {
             <option value="p2p" ${a.stream_mode === "p2p" ? "selected" : ""}>Local P2P (wyze://)</option>
           </select>`
         : "";
+    const reauthBtn =
+      a.provider === "nest"
+        ? `<button class="btn sm secondary" data-reauth="${a.id}">Re-authorize</button>`
+        : "";
     row.innerHTML = `
       <div>
         <strong>${esc(a.name)}</strong> <span class="badge">${esc(a.provider.toUpperCase())}</span>
@@ -210,12 +216,38 @@ function renderAccounts(accs) {
       </div>
       <div class="actions">
         ${modeSelect}
+        ${reauthBtn}
         <button class="btn sm primary" data-sync="${a.id}">Sync</button>
         <button class="btn sm danger" data-delacc="${a.id}">Remove</button>
       </div>
     `;
     list.appendChild(row);
   }
+
+  list.querySelectorAll("[data-reauth]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const a = accountsCache.find((x) => x.id === b.dataset.reauth);
+      if (!a) return;
+      switchAccountProvider("nest");
+      $("nestAccountId").value = a.id;
+      $("nestName").value = a.name || "";
+      $("nestProjectId").value = a.project_id || "";
+      $("nestClientId").value = a.client_id || "";
+      $("nestRedirectUri").value = a.redirect_uri || "https://www.google.com";
+      $("nestClientSecret").value = "";
+      $("nestClientSecret").required = !a.has_client_secret;
+      $("nestClientSecret").placeholder = a.has_client_secret
+        ? "Saved — leave blank to keep existing secret"
+        : "GOCSPX-...";
+      $("nestAuthCode").value = "";
+      $("nestRefreshToken").value = "";
+      $("nestError").classList.add("hidden");
+      validateNestHints();
+      $("nestPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      $("btnNestAuthUrl").focus();
+      toast("Pre-filled Google Nest credentials — click '1. Open Google Authorization' to re-authorize");
+    });
+  });
 
   list.querySelectorAll("[data-streammode]").forEach((sel) => {
     sel.addEventListener("change", async () => {
@@ -504,8 +536,13 @@ function validateNestHints() {
   else if (clientId.includes(".apps.googleusercontent.com")) setHint("hintNestClientId", "OAuth Client ID ✓", "ok");
   else setHint("hintNestClientId", "Expected *.apps.googleusercontent.com", "muted");
 
-  if (!clientSecret) setHint("hintNestClientSecret", "", "muted");
-  else setHint("hintNestClientSecret", `${clientSecret.length} chars ✓`, "muted");
+  if (!clientSecret) {
+    if ($("nestAccountId").value.trim() && !$("nestClientSecret").required) {
+      setHint("hintNestClientSecret", "Keeping saved OAuth Client Secret", "ok");
+    } else {
+      setHint("hintNestClientSecret", "", "muted");
+    }
+  } else setHint("hintNestClientSecret", `${clientSecret.length} chars ✓`, "muted");
 
   if (!$("nestAuthCode").value.trim()) setHint("hintNestAuthCode", "", "muted");
   else if (authCode) setHint("hintNestAuthCode", "Authorization code detected ✓", "ok");
@@ -553,6 +590,7 @@ $("nestForm").addEventListener("submit", async (e) => {
   errBox.classList.add("hidden");
   errBox.textContent = "";
 
+  const accountId = $("nestAccountId").value.trim();
   const projectId = stripAllSpaces($("nestProjectId").value);
   const clientId = stripAllSpaces($("nestClientId").value);
   const clientSecret = stripAllSpaces($("nestClientSecret").value);
@@ -574,7 +612,8 @@ $("nestForm").addEventListener("submit", async (e) => {
   if (!UUID_RE.test(projectId)) {
     return showErr(`Device Access Project ID must be a 36-character UUID (currently ${projectId.length} characters).`);
   }
-  if (!clientId || !clientSecret) {
+  const hasSavedSecret = !!accountId && !$("nestClientSecret").required;
+  if (!clientId || (!clientSecret && !hasSavedSecret)) {
     return showErr("Enter your OAuth Client ID and OAuth Client Secret.");
   }
   if (!authCode && !refreshToken) {
@@ -595,13 +634,17 @@ $("nestForm").addEventListener("submit", async (e) => {
         refresh_token: refreshToken,
       },
     };
+    if (accountId) payload.account_id = accountId;
     const res = await api("/api/accounts", { method: "POST", body: JSON.stringify(payload) });
     if (res.sync_error) {
       showErr("Connected Google Nest account, but camera discovery failed: " + res.sync_error);
       refreshAll();
     } else {
-      toast(`Connected Google Nest & discovered ${(res.cameras || []).length} camera(s)`);
+      toast(`${accountId ? "Re-authorized" : "Connected"} Google Nest & discovered ${(res.cameras || []).length} camera(s)`);
       $("nestForm").reset();
+      $("nestAccountId").value = "";
+      $("nestClientSecret").required = true;
+      $("nestClientSecret").placeholder = "GOCSPX-...";
       $("nestRedirectUri").value = "https://www.google.com";
       validateNestHints();
       refreshAll();

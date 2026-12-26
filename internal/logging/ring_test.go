@@ -76,4 +76,10 @@ func TestSecretAndURLRedaction(t *testing.T) {
 	if strings.Contains(redWyze, "SECRET_ENR") || !strings.Contains(redWyze, "mac=80482C28CE69") {
 		t.Fatalf("unexpected wyze URL redaction: %q", redWyze)
 	}
+
+	hassURL := "hass://127.0.0.1:8080?entity_id=AVPHwEu1&token=onvif-bridge"
+	redHass := RedactURL(hassURL)
+	if strings.Contains(redHass, "onvif-bridge") || !strings.Contains(redHass, "entity_id=AVPHwEu1") {
+		t.Fatalf("unexpected hass URL redaction: %q", redHass)
+	}
 }

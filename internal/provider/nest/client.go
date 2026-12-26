@@ -34,17 +34,48 @@ type TokenResponse struct {
 
 // Device describes a Google Nest camera/doorbell/display parsed from the SDM API.
 type Device struct {
-	DeviceID           string
-	ResourceName       string
-	Type               string
-	Model              string
-	DisplayName        string
-	RoomName           string
-	Width              int
-	Height             int
-	SupportedProtocols []string
-	PreferredProtocol  string
-	Online             bool
+	DeviceID              string
+	ResourceName          string
+	Type                  string
+	Model                 string
+	DisplayName           string
+	RoomName              string
+	Width                 int
+	Height                int
+	HasExplicitResolution bool
+	SupportedProtocols    []string
+	PreferredProtocol     string
+	Online                bool
+}
+
+// WebRTCSession holds the result of GenerateWebRtcStream or ExtendWebRtcStream.
+type WebRTCSession struct {
+	AnswerSDP      string
+	MediaSessionID string
+	ExpiresAt      time.Time
+}
+
+// SDMCommandError represents an error returned by Google Smart Device Management executeCommand.
+type SDMCommandError struct {
+	StatusCode int
+	Code       int
+	Status     string
+	Message    string
+}
+
+func (e *SDMCommandError) Error() string {
+	if e.Code != 0 || e.Status != "" || e.Message != "" {
+		return fmt.Sprintf("google SDM error (%d %s): %s", e.Code, e.Status, e.Message)
+	}
+	return fmt.Sprintf("google SDM command failed (HTTP %d)", e.StatusCode)
+}
+
+// EffectiveStatusCode returns the HTTP status code or SDM error code if HTTP status is unset.
+func (e *SDMCommandError) EffectiveStatusCode() int {
+	if e.StatusCode != 0 {
+		return e.StatusCode
+	}
+	return e.Code
 }
 
 // Client handles Google OAuth2 token operations and Smart Device Management API calls.
@@ -221,6 +252,13 @@ func (c *Client) postOAuthForm(ctx context.Context, form url.Values) (*TokenResp
 
 	if resp.StatusCode >= 400 || raw.Error != "" || raw.AccessToken == "" {
 		msg := strings.TrimSpace(raw.ErrorDescription)
+		if strings.EqualFold(strings.TrimSpace(raw.Error), "invalid_grant") {
+			base := "google oauth error (invalid_grant)"
+			if msg != "" {
+				base = fmt.Sprintf("google oauth error (invalid_grant): %s", msg)
+			}
+			return nil, fmt.Errorf("%s — Google Cloud OAuth apps in 'Testing' mode expire refresh tokens after 7 days. Click Re-authorize on the Google Nest account and publish your OAuth consent screen to 'In production' in Google Cloud Console.", base)
+		}
 		if raw.Error != "" && msg != "" {
 			return nil, fmt.Errorf("google oauth error (%s): %s", raw.Error, msg)
 		}
@@ -349,13 +387,17 @@ func (c *Client) ListCameras(ctx context.Context, accessToken, projectID string)
 			}
 		}
 
-		width, height := 1920, 1080
+		var width, height int
+		hasExplicitRes := false
 		if resMap, ok := liveMap["maxVideoResolution"].(map[string]any); ok {
 			if w, ok := resMap["width"].(float64); ok && w > 0 {
 				width = int(w)
 			}
 			if h, ok := resMap["height"].(float64); ok && h > 0 {
 				height = int(h)
+			}
+			if width > 0 && height > 0 {
+				hasExplicitRes = true
 			}
 		}
 
@@ -392,20 +434,181 @@ func (c *Client) ListCameras(ctx context.Context, accessToken, projectID string)
 		}
 
 		out = append(out, Device{
-			DeviceID:           devID,
-			ResourceName:       raw.Name,
-			Type:               raw.Type,
-			Model:              model,
-			DisplayName:        displayName,
-			RoomName:           roomName,
-			Width:              width,
-			Height:             height,
-			SupportedProtocols: protocols,
-			PreferredProtocol:  preferred,
-			Online:             online,
+			DeviceID:              devID,
+			ResourceName:          raw.Name,
+			Type:                  raw.Type,
+			Model:                 model,
+			DisplayName:           displayName,
+			RoomName:              roomName,
+			Width:                 width,
+			Height:                height,
+			HasExplicitResolution: hasExplicitRes,
+			SupportedProtocols:    protocols,
+			PreferredProtocol:     preferred,
+			Online:                online,
 		})
 	}
 	return out, nil
+}
+
+type sdmCommandResponse struct {
+	Results struct {
+		AnswerSDP      string `json:"answerSdp"`
+		MediaSessionID string `json:"mediaSessionId"`
+		ExpiresAt      string `json:"expiresAt"`
+	} `json:"results"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+	} `json:"error"`
+}
+
+func (c *Client) executeSDMCommand(ctx context.Context, accessToken, projectID, deviceID, command string, params map[string]any) (*sdmCommandResponse, error) {
+	token := strings.TrimSpace(accessToken)
+	if token == "" {
+		return nil, ErrTokenExpired
+	}
+	cleanProject := StripWhitespace(projectID)
+	cleanDevice := StripWhitespace(deviceID)
+	if cleanProject == "" || cleanDevice == "" {
+		return nil, errors.New("Device Access Project ID and Device ID are required")
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"command": command,
+		"params":  params,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	baseURL := strings.TrimRight(c.SDMBaseURL, "/")
+	if baseURL == "" {
+		baseURL = DefaultSDMBaseURL
+	}
+	endpoint := fmt.Sprintf("%s/v1/enterprises/%s/devices/%s:executeCommand",
+		baseURL, url.PathEscape(cleanProject), url.PathEscape(cleanDevice))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(payload)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("google SDM command request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read google SDM command response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, ErrTokenExpired
+	}
+
+	var parsed sdmCommandResponse
+	if len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, &parsed); err != nil {
+			if resp.StatusCode >= 400 {
+				return nil, &SDMCommandError{
+					StatusCode: resp.StatusCode,
+					Code:       resp.StatusCode,
+					Message:    strings.TrimSpace(string(respBytes)),
+				}
+			}
+			return nil, fmt.Errorf("decode google SDM command response (HTTP %d): %w", resp.StatusCode, err)
+		}
+	}
+
+	if resp.StatusCode >= 400 || parsed.Error != nil {
+		cmdErr := &SDMCommandError{StatusCode: resp.StatusCode}
+		if parsed.Error != nil {
+			cmdErr.Code = parsed.Error.Code
+			cmdErr.Status = parsed.Error.Status
+			cmdErr.Message = parsed.Error.Message
+		} else {
+			cmdErr.Code = resp.StatusCode
+			cmdErr.Message = strings.TrimSpace(string(respBytes))
+		}
+		return nil, cmdErr
+	}
+	return &parsed, nil
+}
+
+func parseSDMTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+// GenerateWebRTCStream starts a new Google SDM WebRTC session for deviceID.
+func (c *Client) GenerateWebRTCStream(ctx context.Context, accessToken, projectID, deviceID, offerSDP string) (*WebRTCSession, error) {
+	parsed, err := c.executeSDMCommand(ctx, accessToken, projectID, deviceID,
+		"sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream",
+		map[string]any{"offerSdp": offerSDP},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(parsed.Results.AnswerSDP) == "" {
+		return nil, errors.New("google SDM GenerateWebRtcStream response missing answerSdp")
+	}
+	return &WebRTCSession{
+		AnswerSDP:      parsed.Results.AnswerSDP,
+		MediaSessionID: strings.TrimSpace(parsed.Results.MediaSessionID),
+		ExpiresAt:      parseSDMTime(parsed.Results.ExpiresAt),
+	}, nil
+}
+
+// ExtendWebRTCStream extends an active Google SDM WebRTC session before it expires.
+func (c *Client) ExtendWebRTCStream(ctx context.Context, accessToken, projectID, deviceID, mediaSessionID string) (*WebRTCSession, error) {
+	sid := strings.TrimSpace(mediaSessionID)
+	if sid == "" {
+		return nil, errors.New("mediaSessionId is required to extend WebRTC stream")
+	}
+	parsed, err := c.executeSDMCommand(ctx, accessToken, projectID, deviceID,
+		"sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream",
+		map[string]any{"mediaSessionId": sid},
+	)
+	if err != nil {
+		return nil, err
+	}
+	nextID := strings.TrimSpace(parsed.Results.MediaSessionID)
+	if nextID == "" {
+		nextID = sid
+	}
+	return &WebRTCSession{
+		MediaSessionID: nextID,
+		ExpiresAt:      parseSDMTime(parsed.Results.ExpiresAt),
+	}, nil
+}
+
+// StopWebRTCStream closes an active Google SDM WebRTC session so device slots are freed immediately.
+func (c *Client) StopWebRTCStream(ctx context.Context, accessToken, projectID, deviceID, mediaSessionID string) error {
+	sid := strings.TrimSpace(mediaSessionID)
+	if sid == "" {
+		return nil
+	}
+	_, err := c.executeSDMCommand(ctx, accessToken, projectID, deviceID,
+		"sdm.devices.commands.CameraLiveStream.StopWebRtcStream",
+		map[string]any{"mediaSessionId": sid},
+	)
+	return err
 }
 
 func friendlyNestModel(sdmType string) string {

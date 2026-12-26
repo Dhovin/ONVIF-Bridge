@@ -5,7 +5,7 @@ Single-container **Go + embedded `go2rtc`** gateway that connects to **Wyze**, *
 ## Features
 
 - **Wyze Account Auto-Discovery**: Authenticate with Wyze Email/Password + Wyze Developer API keys (including 2FA TOTP/SMS support, built-in native AWS KVS WebRTC signaling for single-container cross-VLAN streaming, optional cloud API proxy, and optional external `wyze-bridge` relay) to automatically discover cameras and expose them as ONVIF + RTSP streams.
-- **Google Nest / Google Home Auto-Discovery**: Connect Google Device Access (Smart Device Management API) credentials with built-in OAuth authorization & automatic refresh token exchange to auto-discover Nest cameras, doorbells, and Nest Hub Max displays via `go2rtc`'s native `nest:` WebRTC/RTSP streaming (including automatic 5-minute session renewal).
+- **Google Nest / Google Home Auto-Discovery**: Connect Google Device Access (Smart Device Management API) credentials with built-in OAuth authorization, automatic refresh token exchange, and one-click **Re-authorize** to auto-discover Nest cameras, doorbells, and Nest Hub Max displays. WebRTC cameras run through ONVIF Bridge's native per-camera session manager (loopback `hass://` signaling with continuous repeating `ExtendWebRtcStream` renewal and clean `StopWebRtcStream` teardown), avoiding `go2rtc`'s multi-camera/one-shot renewal bug. Legacy RTSP-only Nest cameras fall back to `go2rtc`'s `nest:` producer.
 - **UniFi Protect ONVIF Compatibility**:
   - Unique deterministic **UUID** and **Virtual MAC (`02:xx:...`)** per camera (preserved across restarts and IP changes).
   - Full Profile S/T SOAP 1.2 endpoints (`GetSystemDateAndTime`, `GetCapabilities`, `GetServices`, `GetDeviceInformation`, `GetNetworkInterfaces`, `GetProfiles`, `GetStreamUri`, `GetSnapshotUri`).
@@ -57,14 +57,15 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
 1. **Create a Device Access Project**: Open the [Google Device Access Console](https://console.nest.google.com/device-access), register (Google charges a one-time \$5 developer fee), and create a project to get your **`Project ID`**.
 2. **Create OAuth Credentials & Enable SDM API**:
    - In the [Google Cloud Console](https://console.cloud.google.com/), enable the **Smart Device Management API**.
-   - Configure the OAuth consent screen (External + add your Google account as a Test User while in testing mode).
+   - Configure the OAuth consent screen (External + add your Google account as a Test User while in testing mode, then click **Publish App** to move it to **In production** so refresh tokens do not expire every 7 days).
    - Under **APIs & Services → Credentials**, create an **OAuth client ID** of type **Web application**, add `https://www.google.com` as an **Authorized redirect URI**, and copy the **`Client ID`** and **`Client Secret`**.
    - Back in the Google Device Access Console, link that **`Client ID`** to your Device Access project.
 3. **Connect in ONVIF Bridge**:
    - Go to **Accounts → Google Nest**, paste your `Project ID`, `Client ID`, and `Client Secret`, then click **1. Open Google Authorization** and grant camera access to your home.
    - Google will redirect your browser to `https://www.google.com/?code=...`. Copy the full URL from the address bar, paste it into **2. Authorization Code or Redirected URL**, and click **Connect & Discover Nest Cameras**.
+   - If a token ever expires (`invalid_grant`), click **Re-authorize** on the connected Google Nest account card — your `Project ID`, `Client ID`, `Redirect URI`, and saved `Client Secret` are preserved automatically so you only need to paste a new authorization URL/code.
 
-> **Nest Notes:** Wired Nest cameras/doorbells work best with UniFi Protect's continuous RTSP recording; battery-only cameras will drain quickly if streamed 24/7. Newer WebRTC Google Home/Nest cameras stream H.264 + Opus audio — if UniFi Protect has trouble with audio, click **Edit** on the camera in ONVIF Bridge and switch **Codec Mode** to **Transcode to H.264/AAC**.
+> **Nest Notes:** WebRTC Nest cameras automatically migrate on startup to ONVIF Bridge's native per-camera session manager (`hass://127.0.0.1:<WEB_PORT>`), giving every camera an independent, continuously renewed SDM `mediaSessionId` (with no OAuth secrets written to `go2rtc.yaml`) and clean `StopWebRtcStream` teardown when disabled or restarted. Wired Nest cameras/doorbells work best with UniFi Protect's continuous RTSP recording; battery-only cameras will drain quickly if streamed 24/7. Newer WebRTC Google Home/Nest cameras stream H.264 + Opus audio — ONVIF Bridge defaults them to **Transcode to H.264 + AAC** with **Keep-Alive** enabled. Custom `Width` / `Height` edits (e.g., `1080x1080` for square doorbells) are preserved across account syncs.
 
 ## Adding Cameras to UniFi Protect
 

@@ -388,7 +388,7 @@ type softResetAction struct {
 
 func isMonitoredWebRTCFormat(formatName string) bool {
 	f := strings.ToLower(strings.TrimSpace(formatName))
-	return strings.HasPrefix(f, "webrtc") || strings.HasPrefix(f, "nest/")
+	return strings.HasPrefix(f, "webrtc") || strings.HasPrefix(f, "nest/") || strings.HasPrefix(f, "hass/")
 }
 
 func (m *Manager) updateStageTrackerLocked(key string, prod *go2rtc.StreamProducer, now time.Time) (progressed bool, stalledFor time.Duration) {

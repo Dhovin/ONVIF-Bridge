@@ -126,8 +126,10 @@
           <div id="nestPanel" class="hidden">
             <h2>Connect Google Nest Account</h2>
             <p class="muted">Connect Google Nest / Google Home cameras via Google's Smart Device Management API: (1) create a project in the <a href="https://console.nest.google.com/device-access" target="_blank" rel="noreferrer">Device Access Console</a>, (2) create a Web OAuth client in <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud Console</a> (authorized redirect URI <code>https://www.google.com</code>) &amp; enable the SDM API, then (3) authorize below.</p>
+            <p class="muted" style="margin-top:-6px;"><strong>Tip:</strong> In Google Cloud Console &rarr; <em>OAuth consent screen</em>, click <strong>Publish App</strong> (<em>In production</em>) so your refresh token does not expire every 7 days.</p>
             <div id="nestError" class="error-banner hidden"></div>
             <form id="nestForm" class="stack" autocomplete="off">
+              <input type="hidden" id="nestAccountId">
               <label>Account Label (optional)
                 <input type="text" id="nestName" placeholder="Google Home" autocomplete="off">
               </label>

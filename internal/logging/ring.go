@@ -23,6 +23,7 @@ var (
 		"client_secret":        true,
 		"refresh_token":        true,
 		"access_token":         true,
+		"token":                true,
 		"password":             true,
 		"enr":                  true,
 		"api_key":              true,
@@ -32,7 +33,7 @@ var (
 		"x-amz-credential":     true,
 	}
 
-	reKeyValSecret = regexp.MustCompile(`(?i)((?:refresh_token|access_token|client_secret|api_key|apikey|password|enr|x-amz-signature|x-amz-security-token)=)([^\s&"']+)`)
+	reKeyValSecret = regexp.MustCompile(`(?i)((?:refresh_token|access_token|token|client_secret|api_key|apikey|password|enr|x-amz-signature|x-amz-security-token)=)([^\s&"']+)`)
 	reJSONSecret   = regexp.MustCompile(`(?i)("(?:refresh_token|access_token|client_secret|api_key|apikey|password|enr)"\s*:\s*")([^"]*)(")`)
 	reBearerSecret = regexp.MustCompile(`(?i)(Authorization:\s*Bearer\s+|Bearer\s+)([^\s"']+)`)
 )
