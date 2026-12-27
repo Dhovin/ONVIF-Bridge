@@ -388,7 +388,7 @@ func TestBuildCameraStreamsRTSPX(t *testing.T) {
 		CodecMode:     config.CodecPassthrough,
 		AudioEnabled:  true,
 		Height:        1080,
-		MainStreamURL: "rtspx://pet:sec@10.1.20.55:322/stream0",
+		MainStreamURL: "rtspx://pet:sec@10.1.20.55:322/stream0#backchannel=0#timeout=15",
 	}
 	passStreams := BuildCameraStreams(passCam, 8554)
 	if passStreams["pet_cam_main"] != passCam.MainStreamURL {
@@ -413,5 +413,27 @@ func TestBuildCameraStreamsRTSPX(t *testing.T) {
 	}
 	if txStreams["pet_cam_sub"] != "ffmpeg:pet_cam_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac" {
 		t.Fatalf("unexpected transcoded _sub: %q", txStreams["pet_cam_sub"])
+	}
+
+	// FFmpeg engine with rtsps:// wraps with ffmpeg:...+copy in passthrough and direct transcode in transcode_h264.
+	ffPassCam := config.Camera{
+		Slug:          "pet_cam",
+		Enabled:       true,
+		Provider:      "wyze",
+		CodecMode:     config.CodecPassthrough,
+		AudioEnabled:  true,
+		Height:        1080,
+		MainStreamURL: "rtsps://pet:sec@10.1.20.55:322/stream0",
+		Metadata:      map[string]string{"rtsp_engine": "ffmpeg"},
+	}
+	ffPassStreams := BuildCameraStreams(ffPassCam, 8554)
+	if ffPassStreams["pet_cam_main"] != "ffmpeg:rtsps://pet:sec@10.1.20.55:322/stream0#video=copy#audio=copy" {
+		t.Fatalf("unexpected ffmpeg rtsps passthrough stream: %+v", ffPassStreams)
+	}
+	ffTxCam := ffPassCam
+	ffTxCam.CodecMode = config.CodecTranscodeH264
+	ffTxStreams := BuildCameraStreams(ffTxCam, 8554)
+	if ffTxStreams["pet_cam_main"] != "ffmpeg:rtsps://pet:sec@10.1.20.55:322/stream0#width=-2#height=1080#video=h264#bitrate=2000k#audio=aac" {
+		t.Fatalf("unexpected ffmpeg rtsps transcode stream: %+v", ffTxStreams)
 	}
 }

@@ -176,7 +176,8 @@ func RedactURL(raw string) string {
 			break
 		}
 	}
-	u, err := url.Parse(toParse)
+	basePart, fragPart, hasFrag := strings.Cut(toParse, "#")
+	u, err := url.Parse(basePart)
 	if err != nil {
 		return RedactSecrets(trimmed)
 	}
@@ -196,7 +197,11 @@ func RedactURL(raw string) string {
 	if changed {
 		u.RawQuery = q.Encode()
 	}
-	return RedactSecrets(prefix + u.String())
+	out := prefix + u.String()
+	if hasFrag {
+		out += "#" + RedactSecrets(fragPart)
+	}
+	return RedactSecrets(out)
 }
 
 type ringLineWriter struct {

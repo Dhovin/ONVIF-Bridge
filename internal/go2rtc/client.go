@@ -154,6 +154,14 @@ func (c *Client) LastSnapshotError(streamName string) string {
 	return c.lastErr[streamName]
 }
 
+// ClearSnapshotCache evicts any cached frame and recorded error for streamName.
+func (c *Client) ClearSnapshotCache(streamName string) {
+	c.mu.Lock()
+	delete(c.frameCache, streamName)
+	delete(c.lastErr, streamName)
+	c.mu.Unlock()
+}
+
 // PutStream registers or updates a stream in go2rtc via PUT /api/streams.
 func (c *Client) PutStream(ctx context.Context, name, src string) error {
 	if strings.TrimSpace(name) == "" || strings.TrimSpace(src) == "" {
@@ -300,6 +308,18 @@ func BuildCameraStreams(cam config.Camera, rtspPort int) map[string]string {
 			rawKey := streamKey + "_raw"
 			out[rawKey] = src
 			out[streamKey] = BuildTranscodeStreamSource(rawKey, cam.AudioEnabled, targetHeight, bitrate)
+			return
+		}
+		lowerSrc := strings.ToLower(src)
+		useFFmpegCopy := (strings.HasPrefix(lowerSrc, "rtsps://") ||
+			(cam.Metadata != nil && strings.EqualFold(strings.TrimSpace(cam.Metadata["rtsp_engine"]), "ffmpeg") && strings.HasPrefix(lowerSrc, "rtsp://"))) &&
+			!strings.HasPrefix(lowerSrc, "ffmpeg:")
+		if useFFmpegCopy {
+			copySrc := "ffmpeg:" + src + "#video=copy"
+			if cam.AudioEnabled {
+				copySrc += "#audio=copy"
+			}
+			out[streamKey] = copySrc
 			return
 		}
 		out[streamKey] = src

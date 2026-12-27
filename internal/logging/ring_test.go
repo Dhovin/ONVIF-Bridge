@@ -83,13 +83,13 @@ func TestSecretAndURLRedaction(t *testing.T) {
 		t.Fatalf("unexpected hass URL redaction: %q", redHass)
 	}
 
-	rtspxURL := "rtspx://petcam:mySecret123@10.1.20.55:322/stream0"
+	rtspxURL := "rtspx://petcam:mySecret123@10.1.20.55:322/stream0#backchannel=0#timeout=15"
 	redRTSPX := RedactURL(rtspxURL)
-	if strings.Contains(redRTSPX, "mySecret123") || !strings.Contains(redRTSPX, "10.1.20.55:322/stream0") {
+	if strings.Contains(redRTSPX, "mySecret123") || !strings.Contains(redRTSPX, "10.1.20.55:322/stream0#backchannel=0#timeout=15") || strings.Contains(redRTSPX, "%23") {
 		t.Fatalf("unexpected rtspx URL redaction: %q", redRTSPX)
 	}
 	ffRTSPX := RedactURL("ffmpeg:" + rtspxURL + "#video=h264")
-	if strings.Contains(ffRTSPX, "mySecret123") || !strings.HasPrefix(ffRTSPX, "ffmpeg:rtspx://") {
+	if strings.Contains(ffRTSPX, "mySecret123") || !strings.HasPrefix(ffRTSPX, "ffmpeg:rtspx://") || strings.Contains(ffRTSPX, "%23") {
 		t.Fatalf("unexpected ffmpeg:rtspx URL redaction: %q", ffRTSPX)
 	}
 }

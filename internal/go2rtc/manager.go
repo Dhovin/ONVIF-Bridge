@@ -179,6 +179,8 @@ func (m *Manager) SyncConfig(st config.State) (string, bool, error) {
 	if st.Settings.DebugMode {
 		cfg.Log["level"] = "debug"
 		cfg.Log["webrtc"] = "trace"
+		cfg.Log["rtsp"] = "trace"
+		cfg.Log["exec"] = "debug"
 	}
 	hw := m.HardwareStatus(st.Settings.HWAccel)
 	h264Args := "-c:v libx264 -g 30 -keyint_min 15 -sc_threshold 0 -bf 0 -fps_mode vfr -force_key_frames expr:gte(t,n_forced*2) -profile:v main -level:v 4.1 -preset:v superfast -pix_fmt:v yuv420p -x264-params sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1"

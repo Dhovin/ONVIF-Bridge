@@ -8,8 +8,8 @@ import (
 )
 
 func TestParseAndBuildLocalRTSPURL(t *testing.T) {
-	// RTSPS URL with special characters in password and /stream0 path.
-	cfg, host, err := ParseLocalRTSPURL("rtsps://petcam:p%40ss%3Aword@10.1.20.55/stream0")
+	// RTSPS URL with special characters in password, /stream0 path, and trailing #fragment stripped.
+	cfg, host, err := ParseLocalRTSPURL("rtsps://petcam:p%40ss%3Aword@10.1.20.55/stream0#backchannel=0#timeout=15")
 	if err != nil {
 		t.Fatalf("ParseLocalRTSPURL failed: %v", err)
 	}
@@ -21,8 +21,15 @@ func TestParseAndBuildLocalRTSPURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildLocalRTSPURL failed: %v", err)
 	}
-	if !strings.HasPrefix(built, "rtspx://") || !strings.Contains(built, "@10.1.20.55:322/stream0") || !strings.Contains(built, "p%40ss%3Aword") {
+	if !strings.HasPrefix(built, "rtspx://") || !strings.Contains(built, "@10.1.20.55:322/stream0#backchannel=0#timeout=15") || !strings.Contains(built, "p%40ss%3Aword") {
 		t.Fatalf("unexpected built rtspx URL: %q", built)
+	}
+	// FFmpeg engine builds standard rtsps:// without rtspx:// or #fragments.
+	cfgFF := cfg
+	cfgFF.Engine = "ffmpeg"
+	builtFF, err := BuildLocalRTSPURL(cfgFF, host)
+	if err != nil || !strings.HasPrefix(builtFF, "rtsps://") || strings.Contains(builtFF, "#") {
+		t.Fatalf("unexpected built ffmpeg rtsps URL: %q err=%v", builtFF, err)
 	}
 	if disp := BuildDisplayRTSPURL(cfg, host); disp != "rtsps://10.1.20.55:322/stream0" {
 		t.Fatalf("unexpected display URL: %q", disp)
@@ -37,7 +44,7 @@ func TestParseAndBuildLocalRTSPURL(t *testing.T) {
 		t.Fatalf("unexpected rtsp parsed cfg=%+v host=%q", cfg2, host2)
 	}
 	built2, err := BuildLocalRTSPURL(cfg2, host2)
-	if err != nil || built2 != "rtsp://user1:pass1@10.1.20.60:554/live" {
+	if err != nil || built2 != "rtsp://user1:pass1@10.1.20.60:554/live#backchannel=0#timeout=15" {
 		t.Fatalf("unexpected built rtsp URL: %q err=%v", built2, err)
 	}
 
@@ -78,7 +85,7 @@ func TestRebuildLocalRTSPStreamAndMigrateSkip(t *testing.T) {
 	if !changed {
 		t.Fatalf("expected RebuildLocalRTSPStream to update host IP from 10.1.20.10 -> 10.1.20.99")
 	}
-	if rebuilt.MainStreamURL != "rtspx://pet:sec@10.1.20.99:322/stream0" || rebuilt.SubStreamURL != "" || rebuilt.Metadata["stream_backend"] != LocalRTSPBackend {
+	if rebuilt.MainStreamURL != "rtspx://pet:sec@10.1.20.99:322/stream0#backchannel=0#timeout=15" || rebuilt.SubStreamURL != "" || rebuilt.Metadata["stream_backend"] != LocalRTSPBackend {
 		t.Fatalf("unexpected rebuilt camera: %+v", rebuilt)
 	}
 
@@ -86,7 +93,7 @@ func TestRebuildLocalRTSPStreamAndMigrateSkip(t *testing.T) {
 	rebuilt.Metadata["rtsp_host_override"] = "10.1.20.200"
 	rebuilt.Metadata["local_ip"] = "10.1.20.123"
 	pinned, changed2 := RebuildLocalRTSPStream(rebuilt)
-	if !changed2 || pinned.MainStreamURL != "rtspx://pet:sec@10.1.20.200:322/stream0" {
+	if !changed2 || pinned.MainStreamURL != "rtspx://pet:sec@10.1.20.200:322/stream0#backchannel=0#timeout=15" {
 		t.Fatalf("expected host override to take precedence, got changed=%v url=%q", changed2, pinned.MainStreamURL)
 	}
 

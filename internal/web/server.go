@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -30,13 +32,15 @@ import (
 
 // Server exposes the Web UI and REST API on :8080.
 type Server struct {
-	store     *store.Store
-	go2rtc    *go2rtc.Manager
-	providers *provider.Registry
-	onvifMgr  *onvif.Manager
-	logger    *slog.Logger
-	logMgr    *logging.Manager
-	mux       *http.ServeMux
+	store            *store.Store
+	go2rtc           *go2rtc.Manager
+	providers        *provider.Registry
+	onvifMgr         *onvif.Manager
+	logger           *slog.Logger
+	logMgr           *logging.Manager
+	mux              *http.ServeMux
+	rtspProbeFn      func(ctx context.Context, cfg wyze.LocalRTSPConfig, host string) (*wyze.RTSPProbeResult, error)
+	ffmpegSnapshotFn func(ctx context.Context, rawRTSPURL string) ([]byte, error)
 }
 
 // NewServer creates a configured web Server.
@@ -48,12 +52,14 @@ func NewServer(
 	logger *slog.Logger,
 ) *Server {
 	s := &Server{
-		store:     st,
-		go2rtc:    g2r,
-		providers: reg,
-		onvifMgr:  om,
-		logger:    logger,
-		mux:       http.NewServeMux(),
+		store:            st,
+		go2rtc:           g2r,
+		providers:        reg,
+		onvifMgr:         om,
+		logger:           logger,
+		mux:              http.NewServeMux(),
+		rtspProbeFn:      wyze.ProbeLocalRTSP,
+		ffmpegSnapshotFn: runFFmpegRTSPSnapshot,
 	}
 	if reg != nil {
 		if prov, err := reg.Get("nest"); err == nil {
@@ -1763,6 +1769,34 @@ type localRTSPReq struct {
 	Username     string `json:"username,omitempty"`
 	Password     string `json:"password,omitempty"`
 	HostOverride string `json:"host_override,omitempty"`
+	Engine       string `json:"engine,omitempty"`
+}
+
+func runFFmpegRTSPSnapshot(ctx context.Context, rawRTSPURL string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-v", "error",
+		"-rtsp_transport", "tcp",
+		"-timeout", "8000000",
+		"-i", rawRTSPURL,
+		"-frames:v", "1",
+		"-f", "image2",
+		"-c:v", "mjpeg",
+		"pipe:1",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("ffmpeg snapshot failed: %s", logging.RedactSecrets(msg))
+	}
+	if stdout.Len() == 0 {
+		return nil, errors.New("ffmpeg returned empty snapshot")
+	}
+	return stdout.Bytes(), nil
 }
 
 func resolveLocalRTSPInput(cam config.Camera, req localRTSPReq) (wyze.LocalRTSPConfig, string, string, error) {
@@ -1792,6 +1826,7 @@ func resolveLocalRTSPInput(cam config.Camera, req localRTSPReq) (wyze.LocalRTSPC
 		} else if urlHost != "" && (knownIP == "" || !strings.EqualFold(urlHost, knownIP)) {
 			cfg.HostOverride = urlHost
 		}
+		cfg.Engine = req.Engine
 	} else {
 		cfg = wyze.LocalRTSPConfig{
 			Scheme:       req.Scheme,
@@ -1800,6 +1835,7 @@ func resolveLocalRTSPInput(cam config.Camera, req localRTSPReq) (wyze.LocalRTSPC
 			Username:     req.Username,
 			Password:     req.Password,
 			HostOverride: req.HostOverride,
+			Engine:       req.Engine,
 		}
 		if (strings.TrimSpace(cfg.Password) == "" || cfg.Password == "REDACTED") && savedPass != "" {
 			cfg.Password = savedPass
@@ -1828,6 +1864,44 @@ func resolveLocalRTSPInput(cam config.Camera, req localRTSPReq) (wyze.LocalRTSPC
 		return cfg, "", "", err
 	}
 	return cfg, effectiveHost, builtURL, nil
+}
+
+func (s *Server) tryGo2RTCRTSPSnapshot(ctx context.Context, slug, go2rtcURL string) ([]byte, []string, error) {
+	if s.go2rtc == nil || s.go2rtc.Client() == nil {
+		return nil, nil, errors.New("go2rtc client is unavailable")
+	}
+	tempStream := slug + "_rtsptest"
+	s.go2rtc.Client().ClearSnapshotCache(tempStream)
+	if err := s.go2rtc.Client().PutStream(ctx, tempStream, go2rtcURL); err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		s.go2rtc.Client().ClearSnapshotCache(tempStream)
+		cleanCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cCancel()
+		_ = s.go2rtc.Client().DeleteStream(cleanCtx, tempStream)
+	}()
+
+	img, snapErr := s.go2rtc.Client().GetSnapshot(ctx, tempStream)
+
+	var medias []string
+	mediaSeen := map[string]struct{}{}
+	stCtx, stCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if statusMap, stErr := s.go2rtc.Client().ListStreamStatus(stCtx); stErr == nil {
+		for _, p := range statusMap[tempStream].Producers {
+			for _, m := range p.Medias {
+				if _, seen := mediaSeen[m]; !seen {
+					mediaSeen[m] = struct{}{}
+					medias = append(medias, m)
+				}
+			}
+		}
+	}
+	stCancel()
+	if snapErr != nil {
+		return nil, medias, snapErr
+	}
+	return img, medias, nil
 }
 
 func (s *Server) handleCameraLocalRTSP(w http.ResponseWriter, r *http.Request) {
@@ -1882,6 +1956,38 @@ func (s *Server) handleCameraLocalRTSP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqEngine := strings.ToLower(strings.TrimSpace(req.Engine))
+	if reqEngine == "" || reqEngine == "auto" {
+		if prevEngine := strings.ToLower(strings.TrimSpace(cam.Metadata["rtsp_engine"])); prevEngine == "ffmpeg" || prevEngine == "go2rtc" {
+			cfg.Engine = prevEngine
+		} else if s.go2rtc != nil && s.go2rtc.Client() != nil {
+			hCtx, hCancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+			healthy := s.go2rtc.Client().Health(hCtx) == nil
+			hCancel()
+			if healthy {
+				tCtx, tCancel := context.WithTimeout(r.Context(), 6*time.Second)
+				_, _, gErr := s.tryGo2RTCRTSPSnapshot(tCtx, cam.Slug, builtURL)
+				tCancel()
+				if gErr != nil && s.ffmpegSnapshotFn != nil {
+					if rawURL, rURLErr := wyze.BuildRawRTSPURL(cfg, effectiveHost); rURLErr == nil {
+						fCtx, fCancel := context.WithTimeout(r.Context(), 9*time.Second)
+						if img, fErr := s.ffmpegSnapshotFn(fCtx, rawURL); fErr == nil && len(img) > 0 {
+							cfg.Engine = "ffmpeg"
+						}
+						fCancel()
+					}
+				}
+			}
+		}
+		knownIP := ""
+		if cam.Metadata != nil {
+			knownIP = strings.TrimSpace(cam.Metadata["local_ip"])
+		}
+		if rebuilt, berr := wyze.BuildLocalRTSPURL(cfg, knownIP); berr == nil {
+			builtURL = rebuilt
+		}
+	}
+
 	updated, uerr := s.store.UpdateCamera(id, func(c *config.Camera) error {
 		if c.Metadata == nil {
 			c.Metadata = map[string]string{}
@@ -1898,6 +2004,7 @@ func (s *Server) handleCameraLocalRTSP(w http.ResponseWriter, r *http.Request) {
 	if s.logger != nil {
 		s.logger.Info("updated Wyze local RTSP stream",
 			"camera", updated.Name,
+			"engine", cfg.Engine,
 			"display_url", wyze.BuildDisplayRTSPURL(cfg, effectiveHost),
 		)
 	}
@@ -1933,10 +2040,33 @@ func classifyRTSPCodecMode(medias []string) string {
 	return config.CodecTranscodeH264
 }
 
+func friendlyRTSPProbeError(probe *wyze.RTSPProbeResult, err error, cfg wyze.LocalRTSPConfig) string {
+	if probe != nil {
+		switch probe.Stage {
+		case "tcp":
+			return fmt.Sprintf("Could not reach TCP port %d — confirm RTSP is enabled in the Wyze app and that your firewall allows TCP %d from ONVIF Bridge to the camera IP.", cfg.Port, cfg.Port)
+		case "tls":
+			if cfg.Scheme == "rtsps" {
+				return "TLS handshake failed — try switching protocol to RTSP (port 554), or confirm Secure RTSP is enabled in the Wyze app."
+			}
+			return "Protocol mismatch — try switching protocol to RTSPS (port 322) if Secure RTSP is enabled in the Wyze app."
+		case "auth":
+			return "Authentication failed — check the RTSP username and password set in the Wyze app (not your Wyze account login)."
+		case "describe":
+			if probe.StatusCode == 404 {
+				return fmt.Sprintf("Stream path %q was not found — try /stream0 or /live (check the exact URL shown in the Wyze app).", cfg.Path)
+			}
+		case "play", "rtp":
+			return "Camera accepted TCP/TLS login and SETUP, but did not send RTP video packets before timeout — try toggling RTSP off/on in the Wyze app or rebooting the camera."
+		}
+	}
+	return friendlyRTSPTestError(err, cfg)
+}
+
 func friendlyRTSPTestError(err error, cfg wyze.LocalRTSPConfig) string {
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") || strings.Contains(msg, "wrong user/pass"):
 		return "Authentication failed — check the RTSP username and password set in the Wyze app (not your Wyze account login)."
 	case strings.Contains(msg, "tls") || strings.Contains(msg, "certificate") || strings.Contains(msg, "handshake") || strings.Contains(msg, "record header"):
 		if cfg.Scheme == "rtsps" {
@@ -1973,67 +2103,123 @@ func (s *Server) handleCameraRTSPTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
-	cfg, effectiveHost, builtURL, rerr := resolveLocalRTSPInput(cam, req)
+	cfg, effectiveHost, _, rerr := resolveLocalRTSPInput(cam, req)
 	if rerr != nil {
 		writeErr(w, http.StatusBadRequest, rerr.Error())
 		return
 	}
 	displayURL := wyze.BuildDisplayRTSPURL(cfg, effectiveHost)
 
-	tempStream := cam.Slug + "_rtsptest"
-	testCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	// 1. Direct Go RTSP/RTSPS probe for accurate stage-by-stage diagnostics (TCP -> TLS -> Auth -> RTP).
+	var probeRes *wyze.RTSPProbeResult
+	if s.rtspProbeFn != nil {
+		pCtx, pCancel := context.WithTimeout(r.Context(), 6*time.Second)
+		var pErr error
+		probeRes, pErr = s.rtspProbeFn(pCtx, cfg, effectiveHost)
+		pCancel()
+		if pErr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":          false,
+				"display_url": displayURL,
+				"probe":       probeRes,
+				"medias":      probeRes.Medias,
+				"error":       pErr.Error(),
+				"hint":        friendlyRTSPProbeError(probeRes, pErr, cfg),
+			})
+			return
+		}
+		// Give the camera's embedded RTSP server a moment to free the session slot after TEARDOWN.
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-r.Context().Done():
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":          false,
+				"display_url": displayURL,
+				"error":       r.Context().Err().Error(),
+			})
+			return
+		}
+	}
 
-	if err := s.go2rtc.Client().PutStream(testCtx, tempStream, builtURL); err != nil {
+	// 2. Try native go2rtc client (rtspx://...#backchannel=0#timeout=15).
+	cfgGo2RTC := cfg
+	cfgGo2RTC.Engine = "go2rtc"
+	knownIP := ""
+	if cam.Metadata != nil {
+		knownIP = strings.TrimSpace(cam.Metadata["local_ip"])
+	}
+	go2rtcURL, err := wyze.BuildLocalRTSPURL(cfgGo2RTC, knownIP)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	gCtx, gCancel := context.WithTimeout(r.Context(), 8*time.Second)
+	img, medias, snapErr := s.tryGo2RTCRTSPSnapshot(gCtx, cam.Slug, go2rtcURL)
+	gCancel()
+	if snapErr == nil && len(img) > 0 {
+		if len(medias) == 0 && probeRes != nil {
+			medias = probeRes.Medias
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          false,
-			"display_url": displayURL,
-			"error":       err.Error(),
-			"hint":        friendlyRTSPTestError(err, cfg),
+			"ok":                     true,
+			"engine":                 "go2rtc",
+			"display_url":            displayURL,
+			"snapshot_bytes":         len(img),
+			"snapshot_data_url":      "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img),
+			"medias":                 medias,
+			"recommended_codec_mode": classifyRTSPCodecMode(medias),
+			"probe":                  probeRes,
 		})
 		return
 	}
-	defer func() {
-		cleanCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cCancel()
-		_ = s.go2rtc.Client().DeleteStream(cleanCtx, tempStream)
-	}()
 
-	img, snapErr := s.go2rtc.Client().GetSnapshot(testCtx, tempStream)
-
-	var medias []string
-	mediaSeen := map[string]struct{}{}
-	stCtx, stCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	if statusMap, stErr := s.go2rtc.Client().ListStreamStatus(stCtx); stErr == nil {
-		for _, p := range statusMap[tempStream].Producers {
-			for _, m := range p.Medias {
-				if _, seen := mediaSeen[m]; !seen {
-					mediaSeen[m] = struct{}{}
-					medias = append(medias, m)
+	// 3. Automatic FFmpeg RTSPS fallback when go2rtc's native RTSP client times out or fails.
+	if s.ffmpegSnapshotFn != nil {
+		if rawURL, rawErr := wyze.BuildRawRTSPURL(cfg, effectiveHost); rawErr == nil {
+			fCtx, fCancel := context.WithTimeout(r.Context(), 9*time.Second)
+			ffImg, ffErr := s.ffmpegSnapshotFn(fCtx, rawURL)
+			fCancel()
+			if ffErr == nil && len(ffImg) > 0 {
+				if len(medias) == 0 && probeRes != nil {
+					medias = probeRes.Medias
 				}
+				if len(medias) == 0 {
+					medias = []string{"video, recvonly, H264"}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":                     true,
+					"engine":                 "ffmpeg",
+					"display_url":            displayURL,
+					"snapshot_bytes":         len(ffImg),
+					"snapshot_data_url":      "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(ffImg),
+					"medias":                 medias,
+					"recommended_codec_mode": classifyRTSPCodecMode(medias),
+					"probe":                  probeRes,
+				})
+				return
+			}
+			if ffErr != nil && snapErr != nil {
+				snapErr = fmt.Errorf("go2rtc: %v; ffmpeg fallback: %v", snapErr, ffErr)
+			} else if ffErr != nil {
+				snapErr = ffErr
 			}
 		}
 	}
-	stCancel()
 
-	if snapErr != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          false,
-			"display_url": displayURL,
-			"medias":      medias,
-			"error":       snapErr.Error(),
-			"hint":        friendlyRTSPTestError(snapErr, cfg),
-		})
-		return
+	if len(medias) == 0 && probeRes != nil {
+		medias = probeRes.Medias
 	}
-
+	hint := friendlyRTSPTestError(snapErr, cfg)
+	if probeRes != nil && probeRes.Stage == "ok" {
+		hint = fmt.Sprintf("Direct RTSP/TLS handshake succeeded (%d-byte RTP packet), but frame decode failed — try saving with Transcode H.264 + AAC or rebooting the camera.", probeRes.FirstRTPBytes)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                     true,
-		"display_url":            displayURL,
-		"snapshot_bytes":         len(img),
-		"snapshot_data_url":      "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img),
-		"medias":                 medias,
-		"recommended_codec_mode": classifyRTSPCodecMode(medias),
+		"ok":          false,
+		"display_url": displayURL,
+		"medias":      medias,
+		"probe":       probeRes,
+		"error":       snapErr.Error(),
+		"hint":        hint,
 	})
 }
 

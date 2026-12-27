@@ -25,6 +25,7 @@ type LocalRTSPConfig struct {
 	Username     string
 	Password     string
 	HostOverride string
+	Engine       string // "go2rtc" (default) or "ffmpeg"
 }
 
 // SupportsLocalRTSP reports models with known Wyze RTSP/RTSPS firmware (UI hint only).
@@ -69,6 +70,11 @@ func NormalizeLocalRTSPConfig(cfg LocalRTSPConfig) (LocalRTSPConfig, error) {
 	cfg.Path = p
 	cfg.Username = strings.TrimSpace(cfg.Username)
 	cfg.HostOverride = strings.TrimSpace(cfg.HostOverride)
+	if strings.EqualFold(strings.TrimSpace(cfg.Engine), "ffmpeg") {
+		cfg.Engine = "ffmpeg"
+	} else {
+		cfg.Engine = "go2rtc"
+	}
 	return cfg, nil
 }
 
@@ -79,6 +85,7 @@ func ParseLocalRTSPURL(raw string) (LocalRTSPConfig, string, error) {
 	if trimmed == "" {
 		return cfg, "", errors.New("RTSP URL is empty")
 	}
+	trimmed, _, _ = strings.Cut(trimmed, "#")
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return cfg, "", errors.New("invalid RTSP URL: " + err.Error())
@@ -130,12 +137,49 @@ func ParseLocalRTSPURL(raw string) (LocalRTSPConfig, string, error) {
 	return cfg, host, nil
 }
 
+// BuildRawRTSPURL returns the standard rtsp:// or rtsps:// URL (no rtspx:// or #fragments),
+// suitable for FFmpeg and direct RTSP clients.
+func BuildRawRTSPURL(cfg LocalRTSPConfig, host string) (string, error) {
+	norm, err := NormalizeLocalRTSPConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	targetHost := norm.HostOverride
+	if targetHost == "" {
+		targetHost = strings.TrimSpace(host)
+	}
+	if targetHost == "" {
+		return "", errors.New("camera LAN IP is unknown")
+	}
+	pathPart := norm.Path
+	rawQuery := ""
+	if idx := strings.IndexByte(pathPart, '?'); idx >= 0 {
+		rawQuery = pathPart[idx+1:]
+		pathPart = pathPart[:idx]
+	}
+	u := url.URL{
+		Scheme:   norm.Scheme,
+		Host:     net.JoinHostPort(targetHost, strconv.Itoa(norm.Port)),
+		Path:     pathPart,
+		RawQuery: rawQuery,
+	}
+	if norm.Username != "" || norm.Password != "" {
+		u.User = url.UserPassword(norm.Username, norm.Password)
+	}
+	return u.String(), nil
+}
+
 // BuildLocalRTSPURL returns a go2rtc-compatible RTSP URL.
-// rtsps maps to rtspx:// so go2rtc keeps TLS encryption while accepting Wyze's self-signed cert.
+// For engine="go2rtc", rtsps maps to rtspx:// (TLS without cert verification) and
+// appends #backchannel=0#timeout=15 so go2rtc never sends ONVIF backchannel Require headers.
+// For engine="ffmpeg", it returns the standard rtsp:// or rtsps:// URL.
 func BuildLocalRTSPURL(cfg LocalRTSPConfig, host string) (string, error) {
 	norm, err := NormalizeLocalRTSPConfig(cfg)
 	if err != nil {
 		return "", err
+	}
+	if norm.Engine == "ffmpeg" {
+		return BuildRawRTSPURL(norm, host)
 	}
 
 	targetHost := norm.HostOverride
@@ -167,7 +211,7 @@ func BuildLocalRTSPURL(cfg LocalRTSPConfig, host string) (string, error) {
 	if norm.Username != "" || norm.Password != "" {
 		u.User = url.UserPassword(norm.Username, norm.Password)
 	}
-	return u.String(), nil
+	return u.String() + "#backchannel=0#timeout=15", nil
 }
 
 // BuildDisplayRTSPURL returns a credential-free display URL (e.g. rtsps://10.1.20.51:322/live).
@@ -216,6 +260,7 @@ func LocalRTSPFromMetadata(meta map[string]string) (LocalRTSPConfig, bool) {
 		Username:     meta["rtsp_user"],
 		Password:     meta["rtsp_pass"],
 		HostOverride: meta["rtsp_host_override"],
+		Engine:       meta["rtsp_engine"],
 	})
 	if err != nil {
 		return LocalRTSPConfig{}, false
@@ -235,6 +280,7 @@ func ApplyLocalRTSPMetadata(meta map[string]string, cfg LocalRTSPConfig) {
 	meta["rtsp_path"] = norm.Path
 	meta["rtsp_user"] = norm.Username
 	meta["rtsp_pass"] = norm.Password
+	meta["rtsp_engine"] = norm.Engine
 	if norm.HostOverride != "" {
 		meta["rtsp_host_override"] = norm.HostOverride
 	} else {
@@ -253,6 +299,7 @@ func ClearLocalRTSPMetadata(meta map[string]string) {
 		"rtsp_user",
 		"rtsp_pass",
 		"rtsp_host_override",
+		"rtsp_engine",
 		"rtsp_has_pass",
 	} {
 		delete(meta, k)

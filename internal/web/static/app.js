@@ -754,7 +754,7 @@ function parseWyzeRtspUrlInput(raw) {
   };
 }
 
-let editCamState = { provider: "", localIp: "", wasLocalRtsp: false, hasSavedRtspPass: false };
+let editCamState = { provider: "", localIp: "", wasLocalRtsp: false, hasSavedRtspPass: false, rtspEngine: "" };
 
 function syncLocalRtspUiVisibility() {
   const isWyze = editCamState.provider === "wyze";
@@ -767,6 +767,7 @@ function syncLocalRtspUiVisibility() {
 $("editLocalRtspEnabled").addEventListener("change", syncLocalRtspUiVisibility);
 
 $("editLocalRtspScheme").addEventListener("change", () => {
+  editCamState.rtspEngine = "";
   const scheme = $("editLocalRtspScheme").value;
   const curPort = parseInt($("editLocalRtspPort").value, 10);
   if (scheme === "rtsps" && (!curPort || curPort === 554)) {
@@ -774,6 +775,10 @@ $("editLocalRtspScheme").addEventListener("change", () => {
   } else if (scheme === "rtsp" && (!curPort || curPort === 322)) {
     $("editLocalRtspPort").value = "554";
   }
+});
+
+["editLocalRtspPort", "editLocalRtspPath", "editLocalRtspHost"].forEach((id) => {
+  $(id).addEventListener("input", () => { editCamState.rtspEngine = ""; });
 });
 
 function applyParsedLocalRtspPaste() {
@@ -790,6 +795,7 @@ function applyParsedLocalRtspPaste() {
   $("editLocalRtspScheme").value = parsed.scheme;
   $("editLocalRtspPort").value = String(parsed.port);
   $("editLocalRtspPath").value = parsed.path;
+  editCamState.rtspEngine = "";
   if (parsed.username) $("editLocalRtspUser").value = parsed.username;
   if (parsed.password && parsed.password !== "REDACTED") $("editLocalRtspPass").value = parsed.password;
   if (parsed.host && editCamState.localIp && parsed.host.toLowerCase() === editCamState.localIp.toLowerCase()) {
@@ -805,7 +811,7 @@ function applyParsedLocalRtspPaste() {
 });
 
 function buildLocalRtspPayload() {
-  return {
+  const payload = {
     enabled: $("editLocalRtspEnabled").checked,
     scheme: $("editLocalRtspScheme").value,
     port: parseInt($("editLocalRtspPort").value, 10) || ($("editLocalRtspScheme").value === "rtsps" ? 322 : 554),
@@ -814,6 +820,8 @@ function buildLocalRtspPayload() {
     password: $("editLocalRtspPass").value,
     host_override: $("editLocalRtspHost").value.trim(),
   };
+  if (editCamState.rtspEngine) payload.engine = editCamState.rtspEngine;
+  return payload;
 }
 
 $("btnTestLocalRtsp").addEventListener("click", async () => {
@@ -821,23 +829,27 @@ $("btnTestLocalRtsp").addEventListener("click", async () => {
   const btn = $("btnTestLocalRtsp");
   const box = $("editLocalRtspTestResult");
   box.classList.remove("hidden");
-  box.innerHTML = `<div class="muted">Testing RTSP stream (up to 15s)...</div>`;
+  box.innerHTML = `<div class="muted">Testing RTSP/TLS handshake &amp; fetching snapshot (up to 18s)...</div>`;
   btn.disabled = true;
   try {
     const payload = buildLocalRtspPayload();
     payload.enabled = true;
+    payload.engine = "auto";
     const res = await api(`/api/cameras/${id}/rtsp-test`, {
       method: "POST",
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
+      const stageBadge = res.probe && res.probe.stage ? ` <span class="badge err">Stage: ${esc(res.probe.stage.toUpperCase())}</span>` : "";
       box.innerHTML = `
-        <div style="color:var(--err)"><strong>Test failed:</strong> ${esc(res.error || "Unknown error")}</div>
+        <div style="color:var(--err)"><strong>Test failed:</strong> ${esc(res.error || "Unknown error")}${stageBadge}</div>
         ${res.hint ? `<div class="muted" style="margin-top:4px;">${esc(res.hint)}</div>` : ""}
         ${res.display_url ? `<div class="muted" style="margin-top:4px;"><code>${esc(res.display_url)}</code></div>` : ""}
       `;
       return;
     }
+    editCamState.rtspEngine = res.engine || "go2rtc";
+    const engLabel = editCamState.rtspEngine === "ffmpeg" ? "FFmpeg RTSPS" : "go2rtc";
     const mediasText = (res.medias || []).length ? res.medias.map((m) => esc(m)).join(" &bull; ") : "Connected";
     const rec = res.recommended_codec_mode || "";
     const recLabel = rec === "passthrough" ? "Passthrough (lowest CPU/GPU)" : "Transcode H.264 + AAC";
@@ -845,7 +857,7 @@ $("btnTestLocalRtsp").addEventListener("click", async () => {
       <div class="rtsp-test-preview">
         ${res.snapshot_data_url ? `<img src="${res.snapshot_data_url}" alt="RTSP test preview">` : ""}
         <div class="stack" style="gap:4px;">
-          <div style="color:var(--ok)"><strong>Stream OK</strong> (${esc(res.snapshot_bytes)} bytes)</div>
+          <div style="color:var(--ok)"><strong>Stream OK via ${esc(engLabel)}</strong> (${esc(res.snapshot_bytes)} bytes)</div>
           <div class="muted"><code>${esc(res.display_url || "")}</code></div>
           <div class="muted">Codecs: ${mediasText}</div>
           ${rec ? `<div style="margin-top:4px;"><span class="muted">Recommended Codec Mode: <strong>${esc(recLabel)}</strong></span> <button type="button" class="btn sm secondary" id="btnApplyRecCodec">Apply</button></div>` : ""}
@@ -892,6 +904,7 @@ function openEditModal(id) {
     localIp: (meta.local_ip || "").trim(),
     wasLocalRtsp: isLocalRtsp,
     hasSavedRtspPass: hasSavedPass,
+    rtspEngine: isLocalRtsp ? (meta.rtsp_engine || "") : "",
   };
   $("editWyzeLocalRtspBox").classList.toggle("hidden", !isWyze);
   if (isWyze) {

@@ -1,13 +1,16 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/onvif-bridge/onvif-bridge/internal/config"
@@ -23,6 +26,7 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 	var mu sync.Mutex
 	cloudIP := "10.1.20.41"
 	var g2rOps []string
+	var g2rFrameFail atomic.Bool
 	mockMedias := []string{"video, recvonly, H264", "audio, recvonly, AAC/16000"}
 
 	mockWyze := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,6 +94,11 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 				})
 			}
 		case "/api/frame.jpeg":
+			if g2rFrameFail.Load() {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_, _ = w.Write([]byte("i/o timeout"))
+				return
+			}
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write([]byte("FAKEJPEG"))
 		default:
@@ -144,6 +153,21 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 	nm := netmgr.NewManager(logger)
 	om := onvif.NewManager(st, g2rMgr, nm, logger)
 	srv := NewServer(st, g2rMgr, reg, om, logger)
+	var failAuthProbe atomic.Bool
+	srv.rtspProbeFn = func(_ context.Context, _ wyze.LocalRTSPConfig, _ string) (*wyze.RTSPProbeResult, error) {
+		if failAuthProbe.Load() {
+			return &wyze.RTSPProbeResult{Stage: "auth", TCPConnected: true, TLSHandshakeOK: true, StatusCode: 401}, errors.New("RTSP DESCRIBE returned RTSP/1.0 401 Unauthorized")
+		}
+		mu.Lock()
+		med := append([]string(nil), mockMedias...)
+		mu.Unlock()
+		return &wyze.RTSPProbeResult{Stage: "ok", TCPConnected: true, TLSHandshakeOK: true, Medias: med, FirstRTPBytes: 1200}, nil
+	}
+	var lastFFURL atomic.Value
+	srv.ffmpegSnapshotFn = func(_ context.Context, rawURL string) ([]byte, error) {
+		lastFFURL.Store(rawURL)
+		return []byte("FFJPEG"), nil
+	}
 
 	// 1. Initial sync discovers both Wyze cameras.
 	rrSync := httptest.NewRecorder()
@@ -175,7 +199,7 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 		t.Fatalf("expected rtsp_has_pass and wyze-local-rtsp in response: %s", bodyStr)
 	}
 	storedPet, _ := st.GetCamera(petCam.ID)
-	if storedPet.MainStreamURL != "rtspx://petcam:myRTSPSecret@10.1.20.41:322/stream0" || storedPet.Metadata["rtsp_host_override"] != "" {
+	if storedPet.MainStreamURL != "rtspx://petcam:myRTSPSecret@10.1.20.41:322/stream0#backchannel=0#timeout=15" || storedPet.Metadata["rtsp_host_override"] != "" {
 		t.Fatalf("unexpected stored Pet Cam after enable: %+v", storedPet)
 	}
 
@@ -187,7 +211,7 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 		t.Fatalf("update local-rtsp failed (%d): %s", rrUpdate.Code, rrUpdate.Body.String())
 	}
 	storedPet, _ = st.GetCamera(petCam.ID)
-	if storedPet.MainStreamURL != "rtsp://petcam:myRTSPSecret@10.1.20.41:554/live" || storedPet.Metadata["rtsp_pass"] != "myRTSPSecret" {
+	if storedPet.MainStreamURL != "rtsp://petcam:myRTSPSecret@10.1.20.41:554/live#backchannel=0#timeout=15" || storedPet.Metadata["rtsp_pass"] != "myRTSPSecret" {
 		t.Fatalf("expected saved password preserved on blank update, got %+v", storedPet)
 	}
 
@@ -217,7 +241,7 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 		t.Fatalf("resync failed (%d): %s", rrResync.Code, rrResync.Body.String())
 	}
 	storedPet, _ = st.GetCamera(petCam.ID)
-	if storedPet.MainStreamURL != "rtsp://petcam:myRTSPSecret@10.1.20.88:554/live" {
+	if storedPet.MainStreamURL != "rtsp://petcam:myRTSPSecret@10.1.20.88:554/live#backchannel=0#timeout=15" {
 		t.Fatalf("expected automatic DHCP IP update to 10.1.20.88, got %q", storedPet.MainStreamURL)
 	}
 
@@ -232,7 +256,7 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rrTest.Body.Bytes(), &testResp); err != nil {
 		t.Fatal(err)
 	}
-	if testResp["ok"] != true || testResp["recommended_codec_mode"] != config.CodecPassthrough || !strings.HasPrefix(testResp["snapshot_data_url"].(string), "data:image/jpeg;base64,") {
+	if testResp["ok"] != true || testResp["engine"] != "go2rtc" || testResp["recommended_codec_mode"] != config.CodecPassthrough || !strings.HasPrefix(testResp["snapshot_data_url"].(string), "data:image/jpeg;base64,") {
 		t.Fatalf("unexpected rtsp-test response (H264+AAC): %+v", testResp)
 	}
 	mu.Lock()
@@ -243,14 +267,43 @@ func TestWyzeLocalRTSPLifecycleSyncAndTestEndpoint(t *testing.T) {
 		t.Fatalf("expected temp stream PUT and DELETE cleanup, got %+v", opsCopy)
 	}
 
-	// H264 + PCMA recommends transcode_h264.
+	// H264 + PCMA recommends transcode_h264; when go2rtc fails, automatic FFmpeg fallback succeeds.
+	g2rFrameFail.Store(true)
 	rrTest2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rrTest2, httptest.NewRequest(http.MethodPost, "/api/cameras/"+petCam.ID+"/rtsp-test",
 		strings.NewReader(`{"scheme":"rtsps","port":322,"path":"/stream0","username":"petcam","password":""}`)))
 	var testResp2 map[string]any
 	_ = json.Unmarshal(rrTest2.Body.Bytes(), &testResp2)
-	if testResp2["recommended_codec_mode"] != config.CodecTranscodeH264 {
-		t.Fatalf("expected transcode_h264 for H264+PCMA, got %+v", testResp2)
+	if testResp2["ok"] != true || testResp2["engine"] != "ffmpeg" || testResp2["recommended_codec_mode"] != config.CodecTranscodeH264 {
+		t.Fatalf("expected ffmpeg fallback with transcode_h264 for H264+PCMA, got %+v", testResp2)
+	}
+	if gotFF, _ := lastFFURL.Load().(string); gotFF != "rtsps://petcam:myRTSPSecret@10.1.20.88:322/stream0" {
+		t.Fatalf("expected raw rtsps:// passed to ffmpeg fallback, got %q", gotFF)
+	}
+	g2rFrameFail.Store(false)
+
+	// Probe auth failure surfaces accurate stage=auth without misleading port-322 firewall error.
+	failAuthProbe.Store(true)
+	rrTestAuth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrTestAuth, httptest.NewRequest(http.MethodPost, "/api/cameras/"+petCam.ID+"/rtsp-test",
+		strings.NewReader(`{"scheme":"rtsps","port":322,"path":"/stream0","username":"petcam","password":"bad"}`)))
+	var authResp map[string]any
+	_ = json.Unmarshal(rrTestAuth.Body.Bytes(), &authResp)
+	if authResp["ok"] != false || !strings.Contains(strings.ToLower(authResp["hint"].(string)), "authentication failed") {
+		t.Fatalf("expected accurate auth failure hint, got %+v", authResp)
+	}
+	failAuthProbe.Store(false)
+
+	// Saving with engine=ffmpeg stores raw rtsps:// and rtsp_engine=ffmpeg.
+	rrSaveFF := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrSaveFF, httptest.NewRequest(http.MethodPut, "/api/cameras/"+petCam.ID+"/local-rtsp",
+		strings.NewReader(`{"enabled":true,"scheme":"rtsps","port":322,"path":"/stream0","username":"petcam","password":"","engine":"ffmpeg"}`)))
+	if rrSaveFF.Code != http.StatusOK {
+		t.Fatalf("save ffmpeg engine failed (%d): %s", rrSaveFF.Code, rrSaveFF.Body.String())
+	}
+	storedPet, _ = st.GetCamera(petCam.ID)
+	if storedPet.MainStreamURL != "rtsps://petcam:myRTSPSecret@10.1.20.88:322/stream0" || storedPet.Metadata["rtsp_engine"] != "ffmpeg" {
+		t.Fatalf("expected stored ffmpeg rtsps:// URL and rtsp_engine=ffmpeg, got %+v", storedPet)
 	}
 
 	// 7. Disable local RTSP restores the account's current mode (P2P).

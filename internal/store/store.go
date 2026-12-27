@@ -389,6 +389,7 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 					"rtsp_user",
 					"rtsp_pass",
 					"rtsp_host_override",
+					"rtsp_engine",
 				} {
 					if v, ok := cam.Metadata[k]; ok {
 						preservedRTSP[k] = v
