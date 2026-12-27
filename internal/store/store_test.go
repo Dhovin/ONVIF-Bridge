@@ -233,3 +233,84 @@ func TestSyncSubStreamAndProportionalDimensions(t *testing.T) {
 		t.Fatalf("expected stale wyze:// SubStreamURL cleared when switching to single-stream KVS, got %q", reSynced[1].SubStreamURL)
 	}
 }
+
+func TestUpsertPreservesWyzeLocalRTSPOverride(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir, testBootstrap(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initial := []provider.DiscoveredCamera{
+		{
+			DeviceID:      "2CAA8E556677",
+			Name:          "Pet Cam",
+			Manufacturer:  "Wyze",
+			Model:         "WYZE_CAKP2JFUS",
+			HardwareMAC:   "2CAA8E556677",
+			MainStreamURL: "webrtc:http://127.0.0.1:8100/api/wyze/signaling/2CAA8E556677?kvs#format=wyze",
+			Online:        true,
+			Metadata: map[string]string{
+				"local_ip":       "10.1.20.11",
+				"p2p_id":         "UID_OLD",
+				"enr":            "ENR_OLD",
+				"dtls":           "true",
+				"stream_backend": "native-kvs",
+			},
+		},
+	}
+	cams, err := st.UpsertDiscoveredCameras("acc-wyze", "wyze", initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.UpdateCamera(cams[0].ID, func(c *config.Camera) error {
+		c.MainStreamURL = "rtspx://pet:secret@10.1.20.11:322/stream0"
+		c.SubStreamURL = ""
+		c.Metadata["local_rtsp"] = "true"
+		c.Metadata["rtsp_scheme"] = "rtsps"
+		c.Metadata["rtsp_port"] = "322"
+		c.Metadata["rtsp_path"] = "/stream0"
+		c.Metadata["rtsp_user"] = "pet"
+		c.Metadata["rtsp_pass"] = "secret"
+		c.Metadata["stream_backend"] = "wyze-local-rtsp"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-sync returns new cloud IP/enr/p2p_id and KVS URL; store must keep RTSP override AND update cloud metadata.
+	resyncInput := []provider.DiscoveredCamera{
+		{
+			DeviceID:      "2CAA8E556677",
+			Name:          "Pet Cam",
+			Manufacturer:  "Wyze",
+			Model:         "WYZE_CAKP2JFUS",
+			HardwareMAC:   "2CAA8E556677",
+			MainStreamURL: "wyze://10.1.20.22?subtype=hd",
+			SubStreamURL:  "wyze://10.1.20.22?subtype=sd",
+			Online:        true,
+			Metadata: map[string]string{
+				"local_ip":       "10.1.20.22",
+				"p2p_id":         "UID_NEW",
+				"enr":            "ENR_NEW",
+				"dtls":           "true",
+				"stream_backend": "go2rtc-p2p",
+			},
+		},
+	}
+	resynced, err := st.UpsertDiscoveredCameras("acc-wyze", "wyze", resyncInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := resynced[0]
+	if got.MainStreamURL != "rtspx://pet:secret@10.1.20.11:322/stream0" || got.SubStreamURL != "" {
+		t.Fatalf("expected local RTSP stream URLs preserved on sync, got main=%q sub=%q", got.MainStreamURL, got.SubStreamURL)
+	}
+	if got.Metadata["local_rtsp"] != "true" || got.Metadata["rtsp_pass"] != "secret" || got.Metadata["stream_backend"] != "wyze-local-rtsp" {
+		t.Fatalf("expected RTSP metadata preserved, got %+v", got.Metadata)
+	}
+	if got.Metadata["local_ip"] != "10.1.20.22" || got.Metadata["enr"] != "ENR_NEW" || got.Metadata["p2p_id"] != "UID_NEW" {
+		t.Fatalf("expected fresh cloud metadata updated, got %+v", got.Metadata)
+	}
+}

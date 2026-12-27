@@ -378,3 +378,40 @@ func TestResetStreamSequence(t *testing.T) {
 		t.Fatalf("unexpected IsTrustedOnlySource behavior")
 	}
 }
+
+func TestBuildCameraStreamsRTSPX(t *testing.T) {
+	// Passthrough mode serves rtspx:// directly on _main and derives 360p _sub.
+	passCam := config.Camera{
+		Slug:          "pet_cam",
+		Enabled:       true,
+		Provider:      "wyze",
+		CodecMode:     config.CodecPassthrough,
+		AudioEnabled:  true,
+		Height:        1080,
+		MainStreamURL: "rtspx://pet:sec@10.1.20.55:322/stream0",
+	}
+	passStreams := BuildCameraStreams(passCam, 8554)
+	if passStreams["pet_cam_main"] != passCam.MainStreamURL {
+		t.Fatalf("expected direct rtspx:// on _main in passthrough mode, got %+v", passStreams)
+	}
+	if _, hasRaw := passStreams["pet_cam_main_raw"]; hasRaw {
+		t.Fatalf("did not expect _main_raw in passthrough mode, got %+v", passStreams)
+	}
+	if passStreams["pet_cam_sub"] != "ffmpeg:pet_cam_main#width=-2#height=360#video=h264#bitrate=512k#audio=copy" {
+		t.Fatalf("unexpected derived _sub in passthrough mode: %q", passStreams["pet_cam_sub"])
+	}
+
+	// Transcode mode uses two-stage pipeline so go2rtc handles TLS (rtspx://) before ffmpeg.
+	txCam := passCam
+	txCam.CodecMode = config.CodecTranscodeH264
+	txStreams := BuildCameraStreams(txCam, 8554)
+	if txStreams["pet_cam_main_raw"] != txCam.MainStreamURL {
+		t.Fatalf("expected _main_raw to hold rtspx:// in transcode mode, got %+v", txStreams)
+	}
+	if txStreams["pet_cam_main"] != "ffmpeg:pet_cam_main_raw#width=-2#height=1080#video=h264#bitrate=2000k#audio=aac" {
+		t.Fatalf("unexpected transcoded _main: %q", txStreams["pet_cam_main"])
+	}
+	if txStreams["pet_cam_sub"] != "ffmpeg:pet_cam_main_raw#width=-2#height=360#video=h264#bitrate=512k#audio=aac" {
+		t.Fatalf("unexpected transcoded _sub: %q", txStreams["pet_cam_sub"])
+	}
+}

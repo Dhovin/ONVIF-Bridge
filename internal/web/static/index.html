@@ -370,8 +370,60 @@
           <span>Keep Stream Warm (24/7 Keep-Alive)</span>
         </label>
         <small class="muted" style="margin-top:-6px;">Recommended for wired Google Nest cameras so UniFi Protect reconnects instantly. Uncheck for battery-only cameras.</small>
+        <div id="editWyzeLocalRtspBox" class="local-rtsp-box hidden">
+          <div class="local-rtsp-header">
+            <label class="checkbox-row">
+              <input type="checkbox" id="editLocalRtspEnabled">
+              <span><strong>Use camera's local RTSP / RTSPS stream</strong></span>
+            </label>
+            <span id="editLocalRtspModelBadge" class="badge"></span>
+          </div>
+          <small class="muted">Enable in Wyze app &rarr; Camera &rarr; Settings &rarr; Advanced Settings &rarr; RTSP. Credentials are created per camera in the Wyze app (not your Wyze account login).</small>
+          <div id="editLocalRtspFields" class="stack hidden" style="margin-top: 10px;">
+            <label>Paste RTSP URL from Wyze app (auto-fills fields below)
+              <input type="text" id="editLocalRtspPasteUrl" placeholder="rtsps://username:password@10.1.20.x:322/stream0 (or /live)" autocomplete="off" spellcheck="false">
+              <small id="hintLocalRtspPaste" class="field-hint muted"></small>
+            </label>
+            <div class="row-2">
+              <label>Protocol
+                <select id="editLocalRtspScheme">
+                  <option value="rtsps" selected>RTSPS (Encrypted TLS, port 322)</option>
+                  <option value="rtsp">RTSP (Standard, port 554)</option>
+                </select>
+              </label>
+              <label>Port
+                <input type="number" id="editLocalRtspPort" min="1" max="65535" value="322">
+              </label>
+            </div>
+            <div class="row-2">
+              <label>Stream Path
+                <input type="text" id="editLocalRtspPath" value="/live" placeholder="/live or /stream0" autocomplete="off" spellcheck="false">
+              </label>
+              <label>Host / IP Override (optional)
+                <input type="text" id="editLocalRtspHost" placeholder="Auto from Wyze Sync" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div class="row-2">
+              <label>RTSP Username
+                <input type="text" id="editLocalRtspUser" placeholder="Camera RTSP username" autocomplete="off" spellcheck="false">
+              </label>
+              <label>RTSP Password
+                <div class="input-with-btn">
+                  <input type="password" id="editLocalRtspPass" placeholder="Camera RTSP password" autocomplete="new-password" spellcheck="false">
+                  <button type="button" class="btn sm secondary toggle-vis" data-target="editLocalRtspPass">Show</button>
+                </div>
+              </label>
+            </div>
+            <div class="actions" style="align-items: center;">
+              <button type="button" class="btn sm secondary" id="btnTestLocalRtsp">Test RTSP</button>
+              <small class="muted">Tests connection &amp; detects codecs without saving.</small>
+            </div>
+            <div id="editLocalRtspTestResult" class="rtsp-test-result hidden"></div>
+          </div>
+        </div>
         <label>Main Stream URL
           <input type="text" id="editCamMainUrl" required>
+          <small id="editCamMainUrlHint" class="muted hidden">Managed automatically by Local RTSP above while enabled.</small>
         </label>
         <label>Sub Stream URL
           <input type="text" id="editCamSubUrl" placeholder="Leave blank to auto-derive low-res 360p substream for ONVIF profile_2">

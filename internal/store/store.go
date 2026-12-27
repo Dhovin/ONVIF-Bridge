@@ -377,11 +377,30 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			if d.FirmwareVersion != "" {
 				cam.FirmwareVersion = d.FirmwareVersion
 			}
-			cam.MainStreamURL = d.MainStreamURL
-			if strings.TrimSpace(d.SubStreamURL) != "" {
-				cam.SubStreamURL = d.SubStreamURL
-			} else if strings.HasPrefix(cam.SubStreamURL, "wyze://") {
-				cam.SubStreamURL = ""
+			isLocalRTSP := strings.EqualFold(strings.TrimSpace(cam.Metadata["local_rtsp"]), "true")
+			var preservedRTSP map[string]string
+			if isLocalRTSP {
+				preservedRTSP = make(map[string]string, 8)
+				for _, k := range []string{
+					"local_rtsp",
+					"rtsp_scheme",
+					"rtsp_port",
+					"rtsp_path",
+					"rtsp_user",
+					"rtsp_pass",
+					"rtsp_host_override",
+				} {
+					if v, ok := cam.Metadata[k]; ok {
+						preservedRTSP[k] = v
+					}
+				}
+			} else {
+				cam.MainStreamURL = d.MainStreamURL
+				if strings.TrimSpace(d.SubStreamURL) != "" {
+					cam.SubStreamURL = d.SubStreamURL
+				} else if strings.HasPrefix(cam.SubStreamURL, "wyze://") {
+					cam.SubStreamURL = ""
+				}
 			}
 			prevCustomDims := cam.Metadata["custom_dimensions"]
 			if d.Width > 0 && d.Height > 0 && prevCustomDims != "true" {
@@ -393,6 +412,15 @@ func (s *Store) UpsertDiscoveredCameras(accountID, providerType string, discover
 			prevKeepAliveMigrated := cam.Metadata["nest_keepalive_migrated"]
 			cam.Online = d.Online
 			cam.Metadata = cloneMap(d.Metadata)
+			if isLocalRTSP {
+				if cam.Metadata == nil {
+					cam.Metadata = make(map[string]string)
+				}
+				for k, v := range preservedRTSP {
+					cam.Metadata[k] = v
+				}
+				cam.Metadata["stream_backend"] = "wyze-local-rtsp"
+			}
 			if prevMigrated != "" {
 				if cam.Metadata == nil {
 					cam.Metadata = make(map[string]string)

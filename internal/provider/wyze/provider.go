@@ -594,6 +594,9 @@ func MigrateLegacyCamera(cam config.Camera, accountCreds map[string]string, webP
 	if cam.Provider != "wyze" {
 		return cam, false
 	}
+	if IsLocalRTSPEnabled(cam.Metadata) {
+		return cam, false
+	}
 	if effectiveBridgeURL(accountCreds) != "" || effectiveStreamMode(accountCreds) == "p2p" || !SupportsKVSWebRTC(cam.Model) {
 		return cam, false
 	}

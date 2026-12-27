@@ -89,6 +89,8 @@ function renderCameras(cams) {
     const c = rt.camera;
     const ep = rt.endpoint;
     const addr = `${ep.AdvertiseIP}:${ep.ONVIFPort}`;
+    const isLocalRtsp = c.provider === "wyze" && c.metadata && c.metadata.local_rtsp === "true";
+    const localRtspDisplay = isLocalRtsp ? formatLocalRtspDisplay(c.metadata) : "";
     const card = document.createElement("div");
     card.className = "cam-card";
     card.innerHTML = `
@@ -99,6 +101,7 @@ function renderCameras(cams) {
         <div class="cam-badges">
           <span class="badge ${rt.running ? "ok" : "err"}">${rt.running ? "ONVIF Active" : "Stopped"}</span>
           <span class="badge">${esc(c.provider.toUpperCase())}</span>
+          ${isLocalRtsp ? `<span class="badge ok">LOCAL RTSP</span>` : ""}
           ${c.discovery_hidden ? `<span class="badge ok">${c.adopted_by ? "Adopted &middot; " + esc(c.adopted_by) : "Adopted"}</span>` : ""}
         </div>
       </div>
@@ -106,7 +109,7 @@ function renderCameras(cams) {
         <div class="cam-title-row">
           <div>
             <h3>${esc(c.name)}</h3>
-            <div class="cam-meta">${esc(c.manufacturer)} ${esc(c.model)} &bull; Main ${c.width}x${c.height}${rt.rtsp_sub_url ? ` &bull; Sub ${c.sub_width || 640}x${c.sub_height || 360}` : ""}</div>
+            <div class="cam-meta">${esc(c.manufacturer)} ${esc(c.model)} &bull; Main ${c.width}x${c.height}${rt.rtsp_sub_url ? ` &bull; Sub ${c.sub_width || 640}x${c.sub_height || 360}` : ""}${localRtspDisplay ? ` &bull; <code>${esc(localRtspDisplay)}</code>` : ""}</div>
           </div>
           <button class="btn sm ${c.enabled ? "secondary" : "primary"}" data-toggle="${c.id}">
             ${c.enabled ? "Disable" : "Enable"}
@@ -713,11 +716,162 @@ $("btnAddTestCam").addEventListener("click", async () => {
   }
 });
 
+// Wyze Local RTSP helpers
+const WYZE_LOCAL_RTSP_MODELS = new Set(["WYZE_CAKP2JFUS", "HL_CAM3", "WYZEC1-JZ", "WYZECP1_JEF"]);
+
+function formatLocalRtspDisplay(meta) {
+  if (!meta) return "";
+  const scheme = (meta.rtsp_scheme || "rtsps").toLowerCase() === "rtsp" ? "rtsp" : "rtsps";
+  const host = (meta.rtsp_host_override || meta.local_ip || "").trim();
+  const port = meta.rtsp_port || (scheme === "rtsps" ? "322" : "554");
+  const path = meta.rtsp_path || "/live";
+  if (!host) return "";
+  return `${scheme}://${host}:${port}${path.startsWith("/") ? path : "/" + path}`;
+}
+
+function parseWyzeRtspUrlInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  let u;
+  try { u = new URL(s); } catch { return null; }
+  const proto = u.protocol.replace(":", "").toLowerCase();
+  if (proto !== "rtsp" && proto !== "rtsps" && proto !== "rtspx") return null;
+  const scheme = proto === "rtsp" ? "rtsp" : "rtsps";
+  const host = u.hostname || "";
+  if (!host) return null;
+  const port = u.port ? parseInt(u.port, 10) : (scheme === "rtsps" ? 322 : 554);
+  if (!port || port < 1 || port > 65535) return null;
+  let path = u.pathname || "/live";
+  if (path === "/") path = "/live";
+  if (u.search) path += u.search;
+  return {
+    scheme,
+    port,
+    path,
+    host,
+    username: decodeURIComponent(u.username || ""),
+    password: decodeURIComponent(u.password || ""),
+  };
+}
+
+let editCamState = { provider: "", localIp: "", wasLocalRtsp: false, hasSavedRtspPass: false };
+
+function syncLocalRtspUiVisibility() {
+  const isWyze = editCamState.provider === "wyze";
+  const enabled = isWyze && $("editLocalRtspEnabled").checked;
+  $("editLocalRtspFields").classList.toggle("hidden", !enabled);
+  $("editCamMainUrl").disabled = enabled;
+  $("editCamMainUrlHint").classList.toggle("hidden", !enabled);
+}
+
+$("editLocalRtspEnabled").addEventListener("change", syncLocalRtspUiVisibility);
+
+$("editLocalRtspScheme").addEventListener("change", () => {
+  const scheme = $("editLocalRtspScheme").value;
+  const curPort = parseInt($("editLocalRtspPort").value, 10);
+  if (scheme === "rtsps" && (!curPort || curPort === 554)) {
+    $("editLocalRtspPort").value = "322";
+  } else if (scheme === "rtsp" && (!curPort || curPort === 322)) {
+    $("editLocalRtspPort").value = "554";
+  }
+});
+
+function applyParsedLocalRtspPaste() {
+  const raw = $("editLocalRtspPasteUrl").value.trim();
+  if (!raw) {
+    setHint("hintLocalRtspPaste", "", "muted");
+    return;
+  }
+  const parsed = parseWyzeRtspUrlInput(raw);
+  if (!parsed) {
+    setHint("hintLocalRtspPaste", "Expected rtsp://user:pass@ip:554/live or rtsps://user:pass@ip:322/stream0", "err");
+    return;
+  }
+  $("editLocalRtspScheme").value = parsed.scheme;
+  $("editLocalRtspPort").value = String(parsed.port);
+  $("editLocalRtspPath").value = parsed.path;
+  if (parsed.username) $("editLocalRtspUser").value = parsed.username;
+  if (parsed.password && parsed.password !== "REDACTED") $("editLocalRtspPass").value = parsed.password;
+  if (parsed.host && editCamState.localIp && parsed.host.toLowerCase() === editCamState.localIp.toLowerCase()) {
+    $("editLocalRtspHost").value = "";
+  } else if (parsed.host) {
+    $("editLocalRtspHost").value = parsed.host;
+  }
+  setHint("hintLocalRtspPaste", `Parsed ${parsed.scheme.toUpperCase()} (${parsed.host}:${parsed.port}${parsed.path})`, "ok");
+}
+
+["input", "blur"].forEach((ev) => {
+  $("editLocalRtspPasteUrl").addEventListener(ev, applyParsedLocalRtspPaste);
+});
+
+function buildLocalRtspPayload() {
+  return {
+    enabled: $("editLocalRtspEnabled").checked,
+    scheme: $("editLocalRtspScheme").value,
+    port: parseInt($("editLocalRtspPort").value, 10) || ($("editLocalRtspScheme").value === "rtsps" ? 322 : 554),
+    path: $("editLocalRtspPath").value.trim() || "/live",
+    username: $("editLocalRtspUser").value.trim(),
+    password: $("editLocalRtspPass").value,
+    host_override: $("editLocalRtspHost").value.trim(),
+  };
+}
+
+$("btnTestLocalRtsp").addEventListener("click", async () => {
+  const id = $("editCamId").value;
+  const btn = $("btnTestLocalRtsp");
+  const box = $("editLocalRtspTestResult");
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="muted">Testing RTSP stream (up to 15s)...</div>`;
+  btn.disabled = true;
+  try {
+    const payload = buildLocalRtspPayload();
+    payload.enabled = true;
+    const res = await api(`/api/cameras/${id}/rtsp-test`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      box.innerHTML = `
+        <div style="color:var(--err)"><strong>Test failed:</strong> ${esc(res.error || "Unknown error")}</div>
+        ${res.hint ? `<div class="muted" style="margin-top:4px;">${esc(res.hint)}</div>` : ""}
+        ${res.display_url ? `<div class="muted" style="margin-top:4px;"><code>${esc(res.display_url)}</code></div>` : ""}
+      `;
+      return;
+    }
+    const mediasText = (res.medias || []).length ? res.medias.map((m) => esc(m)).join(" &bull; ") : "Connected";
+    const rec = res.recommended_codec_mode || "";
+    const recLabel = rec === "passthrough" ? "Passthrough (lowest CPU/GPU)" : "Transcode H.264 + AAC";
+    box.innerHTML = `
+      <div class="rtsp-test-preview">
+        ${res.snapshot_data_url ? `<img src="${res.snapshot_data_url}" alt="RTSP test preview">` : ""}
+        <div class="stack" style="gap:4px;">
+          <div style="color:var(--ok)"><strong>Stream OK</strong> (${esc(res.snapshot_bytes)} bytes)</div>
+          <div class="muted"><code>${esc(res.display_url || "")}</code></div>
+          <div class="muted">Codecs: ${mediasText}</div>
+          ${rec ? `<div style="margin-top:4px;"><span class="muted">Recommended Codec Mode: <strong>${esc(recLabel)}</strong></span> <button type="button" class="btn sm secondary" id="btnApplyRecCodec">Apply</button></div>` : ""}
+        </div>
+      </div>
+    `;
+    const applyBtn = $("btnApplyRecCodec");
+    if (applyBtn && rec) {
+      applyBtn.addEventListener("click", () => {
+        $("editCamCodec").value = rec;
+        toast(`Codec Mode set to ${rec === "passthrough" ? "Passthrough" : "Transcode H.264 + AAC"} (click Save Changes to apply)`);
+      });
+    }
+  } catch (err) {
+    box.innerHTML = `<div style="color:var(--err)"><strong>Test error:</strong> ${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // Edit camera
 function openEditModal(id) {
   const rt = camerasCache.find((x) => x.camera.id === id);
   if (!rt) return;
   const c = rt.camera;
+  const meta = c.metadata || {};
   $("editCamId").value = c.id;
   $("editCamName").value = c.name;
   $("editCamPort").value = c.onvif_port;
@@ -729,27 +883,71 @@ function openEditModal(id) {
   $("editCamKeepAlive").checked = !!c.keep_alive;
   $("editCamMainUrl").value = c.main_stream_url;
   $("editCamSubUrl").value = c.sub_stream_url || "";
+
+  const isWyze = c.provider === "wyze";
+  const isLocalRtsp = isWyze && meta.local_rtsp === "true";
+  const hasSavedPass = isWyze && meta.rtsp_has_pass === "true";
+  editCamState = {
+    provider: c.provider,
+    localIp: (meta.local_ip || "").trim(),
+    wasLocalRtsp: isLocalRtsp,
+    hasSavedRtspPass: hasSavedPass,
+  };
+  $("editWyzeLocalRtspBox").classList.toggle("hidden", !isWyze);
+  if (isWyze) {
+    const supported = WYZE_LOCAL_RTSP_MODELS.has(String(c.model || "").toUpperCase());
+    const badge = $("editLocalRtspModelBadge");
+    badge.textContent = supported ? "Supported model" : "Requires Wyze RTSP firmware";
+    badge.className = "badge " + (supported ? "ok" : "");
+    $("editLocalRtspEnabled").checked = isLocalRtsp;
+    $("editLocalRtspPasteUrl").value = "";
+    setHint("hintLocalRtspPaste", "", "muted");
+    const scheme = (meta.rtsp_scheme || "rtsps").toLowerCase() === "rtsp" ? "rtsp" : "rtsps";
+    $("editLocalRtspScheme").value = scheme;
+    $("editLocalRtspPort").value = meta.rtsp_port || (scheme === "rtsps" ? "322" : "554");
+    $("editLocalRtspPath").value = meta.rtsp_path || "/live";
+    $("editLocalRtspHost").value = meta.rtsp_host_override || "";
+    $("editLocalRtspHost").placeholder = editCamState.localIp ? `Auto (${editCamState.localIp})` : "Auto from Wyze Sync";
+    $("editLocalRtspUser").value = meta.rtsp_user || "";
+    $("editLocalRtspPass").value = "";
+    $("editLocalRtspPass").placeholder = hasSavedPass ? "Saved — leave blank to keep" : "Camera RTSP password";
+    $("editLocalRtspTestResult").classList.add("hidden");
+    $("editLocalRtspTestResult").innerHTML = "";
+  }
+  syncLocalRtspUiVisibility();
   $("modalEditCam").classList.remove("hidden");
 }
 
 $("editCamForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const id = $("editCamId").value;
+  const isWyze = editCamState.provider === "wyze";
+  const nowLocalRtsp = isWyze && $("editLocalRtspEnabled").checked;
+  const manageLocalRtsp = isWyze && (editCamState.wasLocalRtsp || nowLocalRtsp);
   try {
+    if (manageLocalRtsp) {
+      await api(`/api/cameras/${id}/local-rtsp`, {
+        method: "PUT",
+        body: JSON.stringify(buildLocalRtspPayload()),
+      });
+    }
+    const camPatch = {
+      name: $("editCamName").value.trim(),
+      onvif_port: parseInt($("editCamPort").value, 10),
+      assigned_ip: $("editCamIP").value.trim(),
+      width: parseInt($("editCamWidth").value, 10) || 1920,
+      height: parseInt($("editCamHeight").value, 10) || 1080,
+      codec_mode: $("editCamCodec").value,
+      audio_enabled: $("editCamAudio").checked,
+      keep_alive: $("editCamKeepAlive").checked,
+    };
+    if (!manageLocalRtsp) {
+      camPatch.main_stream_url = $("editCamMainUrl").value.trim();
+      camPatch.sub_stream_url = $("editCamSubUrl").value.trim();
+    }
     await api(`/api/cameras/${id}`, {
       method: "PUT",
-      body: JSON.stringify({
-        name: $("editCamName").value.trim(),
-        onvif_port: parseInt($("editCamPort").value, 10),
-        assigned_ip: $("editCamIP").value.trim(),
-        width: parseInt($("editCamWidth").value, 10) || 1920,
-        height: parseInt($("editCamHeight").value, 10) || 1080,
-        codec_mode: $("editCamCodec").value,
-        audio_enabled: $("editCamAudio").checked,
-        keep_alive: $("editCamKeepAlive").checked,
-        main_stream_url: $("editCamMainUrl").value.trim(),
-        sub_stream_url: $("editCamSubUrl").value.trim(),
-      }),
+      body: JSON.stringify(camPatch),
     });
     $("modalEditCam").classList.add("hidden");
     toast("Camera updated");

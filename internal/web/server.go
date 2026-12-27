@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,6 +100,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/cameras/{id}/selftest", s.handleCameraSelfTest)
 	s.mux.HandleFunc("POST /api/cameras/{id}/probe-stream", s.handleCameraProbeStream)
 	s.mux.HandleFunc("POST /api/cameras/{id}/reconnect", s.handleCameraReconnect)
+	s.mux.HandleFunc("PUT /api/cameras/{id}/local-rtsp", s.handleCameraLocalRTSP)
+	s.mux.HandleFunc("POST /api/cameras/{id}/rtsp-test", s.handleCameraRTSPTest)
 	s.mux.HandleFunc("GET /api/cameras/{id}/snapshot", s.handleCameraSnapshot)
 
 	sub, err := fs.Sub(staticFS, "static")
@@ -264,12 +267,18 @@ func sanitizeCameraForAPI(cam config.Camera) config.Camera {
 	cam.MainStreamURL = logging.RedactURL(cam.MainStreamURL)
 	cam.SubStreamURL = logging.RedactURL(cam.SubStreamURL)
 	if cam.Metadata != nil {
-		cleaned := make(map[string]string, len(cam.Metadata))
+		hasRTSPPass := strings.TrimSpace(cam.Metadata["rtsp_pass"]) != ""
+		cleaned := make(map[string]string, len(cam.Metadata)+1)
 		for k, v := range cam.Metadata {
-			if strings.EqualFold(k, "enr") {
+			if strings.EqualFold(k, "enr") || strings.EqualFold(k, "rtsp_pass") {
 				continue
 			}
 			cleaned[k] = v
+		}
+		if hasRTSPPass {
+			cleaned["rtsp_has_pass"] = "true"
+		} else {
+			delete(cleaned, "rtsp_has_pass")
 		}
 		cam.Metadata = cleaned
 	}
@@ -569,6 +578,9 @@ func (s *Server) handleAccountStreamMode(w http.ResponseWriter, r *http.Request)
 	var accountCams []config.Camera
 	for _, c := range s.store.ListCameras() {
 		if c.Provider == "wyze" && (c.AccountID == saved.ID || c.AccountID == "") {
+			if wyze.IsLocalRTSPEnabled(c.Metadata) {
+				continue
+			}
 			accountCams = append(accountCams, c)
 		}
 	}
@@ -590,17 +602,11 @@ func (s *Server) handleAccountStreamMode(w http.ResponseWriter, r *http.Request)
 			accountCams = synced
 		} else {
 			for _, c := range accountCams {
-				mainP2P, subP2P, ok := wyze.BuildLocalP2PStreamURLs(c)
-				if !ok {
+				if _, _, ok := wyze.BuildLocalP2PStreamURLs(c); !ok {
 					continue
 				}
 				_, _ = s.store.UpdateCamera(c.ID, func(cam *config.Camera) error {
-					cam.MainStreamURL = mainP2P
-					cam.SubStreamURL = subP2P
-					if cam.Metadata == nil {
-						cam.Metadata = map[string]string{}
-					}
-					cam.Metadata["stream_backend"] = "go2rtc-p2p"
+					s.restoreWyzeAccountStream(cam, saved, true, localPort)
 					return nil
 				})
 			}
@@ -618,12 +624,7 @@ func (s *Server) handleAccountStreamMode(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			_, _ = s.store.UpdateCamera(c.ID, func(cam *config.Camera) error {
-				cam.MainStreamURL = wyze.NativeKVSStreamURL(localPort, mac)
-				cam.SubStreamURL = ""
-				if cam.Metadata == nil {
-					cam.Metadata = map[string]string{}
-				}
-				cam.Metadata["stream_backend"] = "native-kvs"
+				s.restoreWyzeAccountStream(cam, saved, true, localPort)
 				return nil
 			})
 		}
@@ -639,6 +640,34 @@ func (s *Server) handleAccountStreamMode(w http.ResponseWriter, r *http.Request)
 		"account": toAccountDTO(updatedAcc),
 		"cameras": sanitizeCamerasForAPI(s.store.ListCameras()),
 	})
+}
+
+func (s *Server) restoreWyzeAccountStream(cam *config.Camera, acc config.Account, hasAcc bool, localPort int) {
+	if cam.Metadata == nil {
+		cam.Metadata = map[string]string{}
+	}
+	mode := "kvs"
+	if hasAcc && strings.EqualFold(strings.TrimSpace(acc.Credentials["stream_mode"]), "p2p") {
+		mode = "p2p"
+	}
+	if mode == "p2p" || !wyze.SupportsKVSWebRTC(cam.Model) {
+		if mainP2P, subP2P, ok := wyze.BuildLocalP2PStreamURLs(*cam); ok {
+			cam.MainStreamURL = mainP2P
+			cam.SubStreamURL = subP2P
+			cam.Metadata["stream_backend"] = "go2rtc-p2p"
+		}
+		return
+	}
+	mac := normalizeMAC(cam.ProviderDeviceID)
+	if mac == "" {
+		mac = normalizeMAC(cam.SerialNumber)
+	}
+	if mac == "" {
+		return
+	}
+	cam.MainStreamURL = wyze.NativeKVSStreamURL(localPort, mac)
+	cam.SubStreamURL = ""
+	cam.Metadata["stream_backend"] = "native-kvs"
 }
 
 func (s *Server) syncAccount(ctx context.Context, acc config.Account) ([]config.Camera, error) {
@@ -660,6 +689,28 @@ func (s *Server) syncAccount(ctx context.Context, acc config.Account) ([]config.
 	cams, err := s.store.UpsertDiscoveredCameras(acc.ID, acc.Provider, discovered)
 	if err != nil {
 		return nil, err
+	}
+	if acc.Provider == "wyze" {
+		for i, c := range cams {
+			if !wyze.IsLocalRTSPEnabled(c.Metadata) {
+				continue
+			}
+			rebuilt, changed := wyze.RebuildLocalRTSPStream(c)
+			if !changed {
+				continue
+			}
+			if updated, uerr := s.store.UpdateCamera(c.ID, func(cur *config.Camera) error {
+				cur.MainStreamURL = rebuilt.MainStreamURL
+				cur.SubStreamURL = rebuilt.SubStreamURL
+				if cur.Metadata == nil {
+					cur.Metadata = map[string]string{}
+				}
+				cur.Metadata["stream_backend"] = wyze.LocalRTSPBackend
+				return nil
+			}); uerr == nil {
+				cams[i] = updated
+			}
+		}
 	}
 	if err := s.onvifMgr.Reconcile(ctx); err != nil {
 		return nil, err
@@ -1554,7 +1605,22 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 		"main_stream_redacted": logging.RedactURL(cam.MainStreamURL),
 	}
 
-	if cam.Provider == "wyze" && (cam.Metadata["stream_backend"] == "native-kvs" || strings.Contains(cam.MainStreamURL, "/api/wyze/signaling/")) {
+	if cam.Provider == "wyze" && wyze.IsLocalRTSPEnabled(cam.Metadata) {
+		cfg, _ := wyze.LocalRTSPFromMetadata(cam.Metadata)
+		knownIP := strings.TrimSpace(cam.Metadata["local_ip"])
+		effectiveHost := cfg.HostOverride
+		if effectiveHost == "" {
+			effectiveHost = knownIP
+		}
+		out["local_rtsp"] = map[string]any{
+			"enabled":     true,
+			"scheme":      cfg.Scheme,
+			"host":        effectiveHost,
+			"port":        cfg.Port,
+			"path":        cfg.Path,
+			"display_url": wyze.BuildDisplayRTSPURL(cfg, knownIP),
+		}
+	} else if cam.Provider == "wyze" && (cam.Metadata["stream_backend"] == "native-kvs" || strings.Contains(cam.MainStreamURL, "/api/wyze/signaling/")) {
 		mac := normalizeMAC(cam.ProviderDeviceID)
 		if mac == "" {
 			mac = normalizeMAC(cam.SerialNumber)
@@ -1686,6 +1752,289 @@ func (s *Server) handleCameraProbeStream(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, out)
+}
+
+type localRTSPReq struct {
+	Enabled      bool   `json:"enabled"`
+	URL          string `json:"url,omitempty"`
+	Scheme       string `json:"scheme,omitempty"`
+	Port         int    `json:"port,omitempty"`
+	Path         string `json:"path,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	HostOverride string `json:"host_override,omitempty"`
+}
+
+func resolveLocalRTSPInput(cam config.Camera, req localRTSPReq) (wyze.LocalRTSPConfig, string, string, error) {
+	savedPass := ""
+	knownIP := ""
+	if cam.Metadata != nil {
+		savedPass = cam.Metadata["rtsp_pass"]
+		knownIP = strings.TrimSpace(cam.Metadata["local_ip"])
+	}
+
+	var cfg wyze.LocalRTSPConfig
+	if strings.TrimSpace(req.URL) != "" {
+		parsedCfg, urlHost, err := wyze.ParseLocalRTSPURL(req.URL)
+		if err != nil {
+			return cfg, "", "", err
+		}
+		cfg = parsedCfg
+		if cfg.Password == "" || cfg.Password == "REDACTED" {
+			if strings.TrimSpace(req.Password) != "" && req.Password != "REDACTED" {
+				cfg.Password = req.Password
+			} else {
+				cfg.Password = savedPass
+			}
+		}
+		if strings.TrimSpace(req.HostOverride) != "" {
+			cfg.HostOverride = strings.TrimSpace(req.HostOverride)
+		} else if urlHost != "" && (knownIP == "" || !strings.EqualFold(urlHost, knownIP)) {
+			cfg.HostOverride = urlHost
+		}
+	} else {
+		cfg = wyze.LocalRTSPConfig{
+			Scheme:       req.Scheme,
+			Port:         req.Port,
+			Path:         req.Path,
+			Username:     req.Username,
+			Password:     req.Password,
+			HostOverride: req.HostOverride,
+		}
+		if (strings.TrimSpace(cfg.Password) == "" || cfg.Password == "REDACTED") && savedPass != "" {
+			cfg.Password = savedPass
+		}
+	}
+
+	var err error
+	cfg, err = wyze.NormalizeLocalRTSPConfig(cfg)
+	if err != nil {
+		return cfg, "", "", err
+	}
+	if strings.TrimSpace(cfg.Username) == "" || strings.TrimSpace(cfg.Password) == "" {
+		return cfg, "", "", errors.New("RTSP username and password (configured in the Wyze app under Settings -> Advanced Settings -> RTSP) are required")
+	}
+
+	effectiveHost := cfg.HostOverride
+	if effectiveHost == "" {
+		effectiveHost = knownIP
+	}
+	if effectiveHost == "" {
+		return cfg, "", "", errors.New("camera LAN IP is unknown — click Sync on your Wyze account or enter a Host / IP override")
+	}
+
+	builtURL, err := wyze.BuildLocalRTSPURL(cfg, knownIP)
+	if err != nil {
+		return cfg, "", "", err
+	}
+	return cfg, effectiveHost, builtURL, nil
+}
+
+func (s *Server) handleCameraLocalRTSP(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cam, err := s.store.GetCamera(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "camera not found")
+		return
+	}
+	if cam.Provider != "wyze" {
+		writeErr(w, http.StatusBadRequest, "local RTSP override is only supported for Wyze cameras")
+		return
+	}
+
+	var req localRTSPReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+
+	if !req.Enabled {
+		acc, hasAcc := s.findAccountForCamera(cam, "wyze")
+		localPort := 8080
+		if prov, perr := s.providers.Get("wyze"); perr == nil {
+			if wp, ok := prov.(interface{ LocalWebPort() int }); ok {
+				localPort = wp.LocalWebPort()
+			}
+		}
+		updated, uerr := s.store.UpdateCamera(id, func(c *config.Camera) error {
+			if c.Metadata == nil {
+				c.Metadata = map[string]string{}
+			}
+			wyze.ClearLocalRTSPMetadata(c.Metadata)
+			s.restoreWyzeAccountStream(c, acc, hasAcc, localPort)
+			return nil
+		})
+		if uerr != nil {
+			writeErr(w, http.StatusInternalServerError, uerr.Error())
+			return
+		}
+		_ = s.onvifMgr.Reconcile(r.Context())
+		if s.go2rtc != nil {
+			_ = s.go2rtc.Reload(r.Context(), s.store.Snapshot())
+		}
+		writeJSON(w, http.StatusOK, sanitizeCameraForAPI(updated))
+		return
+	}
+
+	cfg, effectiveHost, builtURL, rerr := resolveLocalRTSPInput(cam, req)
+	if rerr != nil {
+		writeErr(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+
+	updated, uerr := s.store.UpdateCamera(id, func(c *config.Camera) error {
+		if c.Metadata == nil {
+			c.Metadata = map[string]string{}
+		}
+		wyze.ApplyLocalRTSPMetadata(c.Metadata, cfg)
+		c.MainStreamURL = builtURL
+		c.SubStreamURL = ""
+		return nil
+	})
+	if uerr != nil {
+		writeErr(w, http.StatusInternalServerError, uerr.Error())
+		return
+	}
+	if s.logger != nil {
+		s.logger.Info("updated Wyze local RTSP stream",
+			"camera", updated.Name,
+			"display_url", wyze.BuildDisplayRTSPURL(cfg, effectiveHost),
+		)
+	}
+	_ = s.onvifMgr.Reconcile(r.Context())
+	if s.go2rtc != nil {
+		_ = s.go2rtc.Reload(r.Context(), s.store.Snapshot())
+	}
+	writeJSON(w, http.StatusOK, sanitizeCameraForAPI(updated))
+}
+
+func classifyRTSPCodecMode(medias []string) string {
+	hasH264 := false
+	hasNonH264Video := false
+	hasNonAACAudio := false
+	for _, m := range medias {
+		upper := strings.ToUpper(m)
+		if strings.Contains(upper, "VIDEO") {
+			if strings.Contains(upper, "H264") || strings.Contains(upper, "AVC") {
+				hasH264 = true
+			} else if strings.Contains(upper, "H265") || strings.Contains(upper, "HEVC") || strings.Contains(upper, "VP8") || strings.Contains(upper, "VP9") || strings.Contains(upper, "AV1") || strings.Contains(upper, "JPEG") {
+				hasNonH264Video = true
+			}
+		}
+		if strings.Contains(upper, "AUDIO") {
+			if strings.Contains(upper, "PCMA") || strings.Contains(upper, "PCMU") || strings.Contains(upper, "OPUS") || strings.Contains(upper, "ALAW") || strings.Contains(upper, "MULAW") || strings.Contains(upper, "G722") || strings.Contains(upper, "PCM") {
+				hasNonAACAudio = true
+			}
+		}
+	}
+	if hasH264 && !hasNonH264Video && !hasNonAACAudio {
+		return config.CodecPassthrough
+	}
+	return config.CodecTranscodeH264
+}
+
+func friendlyRTSPTestError(err error, cfg wyze.LocalRTSPConfig) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+		return "Authentication failed — check the RTSP username and password set in the Wyze app (not your Wyze account login)."
+	case strings.Contains(msg, "tls") || strings.Contains(msg, "certificate") || strings.Contains(msg, "handshake") || strings.Contains(msg, "record header"):
+		if cfg.Scheme == "rtsps" {
+			return "TLS handshake failed — try switching protocol to RTSP (port 554), or confirm Secure RTSP is enabled in the Wyze app."
+		}
+		return "Protocol mismatch — try switching protocol to RTSPS (port 322) if Secure RTSP is enabled in the Wyze app."
+	case strings.Contains(msg, "connection refused") || strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "unreachable"):
+		return fmt.Sprintf("Could not reach TCP port %d — confirm RTSP is enabled in the Wyze app and that your firewall allows TCP %d from ONVIF Bridge to the camera IP.", cfg.Port, cfg.Port)
+	case strings.Contains(msg, "404") || strings.Contains(msg, "not found"):
+		return fmt.Sprintf("Stream path %q was not found — try /stream0 or /live (check the exact URL shown in the Wyze app).", cfg.Path)
+	default:
+		return "Verify the URL, credentials, and path shown in Wyze app → Settings → Advanced Settings → RTSP."
+	}
+}
+
+func (s *Server) handleCameraRTSPTest(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cam, err := s.store.GetCamera(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "camera not found")
+		return
+	}
+	if cam.Provider != "wyze" {
+		writeErr(w, http.StatusBadRequest, "local RTSP test is only supported for Wyze cameras")
+		return
+	}
+	if s.go2rtc == nil || s.go2rtc.Client() == nil {
+		writeErr(w, http.StatusServiceUnavailable, "go2rtc client is unavailable")
+		return
+	}
+
+	var req localRTSPReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	cfg, effectiveHost, builtURL, rerr := resolveLocalRTSPInput(cam, req)
+	if rerr != nil {
+		writeErr(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+	displayURL := wyze.BuildDisplayRTSPURL(cfg, effectiveHost)
+
+	tempStream := cam.Slug + "_rtsptest"
+	testCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := s.go2rtc.Client().PutStream(testCtx, tempStream, builtURL); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          false,
+			"display_url": displayURL,
+			"error":       err.Error(),
+			"hint":        friendlyRTSPTestError(err, cfg),
+		})
+		return
+	}
+	defer func() {
+		cleanCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cCancel()
+		_ = s.go2rtc.Client().DeleteStream(cleanCtx, tempStream)
+	}()
+
+	img, snapErr := s.go2rtc.Client().GetSnapshot(testCtx, tempStream)
+
+	var medias []string
+	mediaSeen := map[string]struct{}{}
+	stCtx, stCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if statusMap, stErr := s.go2rtc.Client().ListStreamStatus(stCtx); stErr == nil {
+		for _, p := range statusMap[tempStream].Producers {
+			for _, m := range p.Medias {
+				if _, seen := mediaSeen[m]; !seen {
+					mediaSeen[m] = struct{}{}
+					medias = append(medias, m)
+				}
+			}
+		}
+	}
+	stCancel()
+
+	if snapErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          false,
+			"display_url": displayURL,
+			"medias":      medias,
+			"error":       snapErr.Error(),
+			"hint":        friendlyRTSPTestError(snapErr, cfg),
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                     true,
+		"display_url":            displayURL,
+		"snapshot_bytes":         len(img),
+		"snapshot_data_url":      "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(img),
+		"medias":                 medias,
+		"recommended_codec_mode": classifyRTSPCodecMode(medias),
+	})
 }
 
 func (s *Server) handleCameraReconnect(w http.ResponseWriter, r *http.Request) {

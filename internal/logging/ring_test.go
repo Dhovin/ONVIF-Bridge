@@ -82,4 +82,14 @@ func TestSecretAndURLRedaction(t *testing.T) {
 	if strings.Contains(redHass, "onvif-bridge") || !strings.Contains(redHass, "entity_id=AVPHwEu1") {
 		t.Fatalf("unexpected hass URL redaction: %q", redHass)
 	}
+
+	rtspxURL := "rtspx://petcam:mySecret123@10.1.20.55:322/stream0"
+	redRTSPX := RedactURL(rtspxURL)
+	if strings.Contains(redRTSPX, "mySecret123") || !strings.Contains(redRTSPX, "10.1.20.55:322/stream0") {
+		t.Fatalf("unexpected rtspx URL redaction: %q", redRTSPX)
+	}
+	ffRTSPX := RedactURL("ffmpeg:" + rtspxURL + "#video=h264")
+	if strings.Contains(ffRTSPX, "mySecret123") || !strings.HasPrefix(ffRTSPX, "ffmpeg:rtspx://") {
+		t.Fatalf("unexpected ffmpeg:rtspx URL redaction: %q", ffRTSPX)
+	}
 }

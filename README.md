@@ -52,6 +52,17 @@ docker pull ghcr.io/dhovin/onvif-bridge:latest
    - Expand **Advanced** if you want to route Wyze cloud auth/discovery through an HTTP/SOCKS5 proxy (`WYZE_PROXY_URL`), specify an external `wyze-bridge` relay URL (`WYZE_BRIDGE_URL`), or paste an existing `access_token`.
 3. Your Wyze cameras will appear automatically under **Cameras**. Click **Test ONVIF** to verify SOAP, WS-Security, RTSP, and JPEG snapshot delivery.
 
+### Wyze Cam v3 Local RTSP / RTSPS (Per-Camera Override)
+For Wyze cameras running RTSP/RTSPS firmware (such as **Wyze Cam v3** `WYZE_CAKP2JFUS`, Cam v2 `WYZEC1-JZ`, or Pan v1 `WYZECP1_JEF`), you can stream directly from the camera with zero Wyze cloud API calls during streaming:
+
+1. In the **Wyze app**, open the camera → **Settings → Advanced Settings → RTSP**, enable RTSP or Secure RTSP (RTSPS), create a per-camera username and password *(not your Wyze account login)*, and copy the generated URL.
+2. In ONVIF Bridge, click **Edit** on the camera, check **Use camera's local RTSP / RTSPS stream**, and paste the URL (e.g. `rtsps://user:pass@10.1.20.x:322/stream0` or `rtsp://user:pass@10.1.20.x:554/live`).
+3. Click **Test RTSP** to preview a live snapshot, inspect detected audio/video codecs, and optionally apply the recommended **Codec Mode** (`Passthrough` for H.264 + AAC/no audio, or `Transcode H.264 + AAC` otherwise), then click **Save Changes**.
+
+- **TLS & Self-Signed Certs:** `rtsps://` URLs are converted internally to `go2rtc`'s `rtspx://` scheme, keeping the stream encrypted over TLS while accepting the camera's self-signed certificate. Your bridge host must be able to open TCP port `322` (RTSPS) or `554` (RTSP) to the camera IP.
+- **Sync & Stream Mode Behavior:** The camera's `local_rtsp` override and credentials persist across Wyze account **Sync** (and automatically update the URL host IP if DHCP changes the camera's IP, unless **Host / IP Override** is set). Account-level **Stream Mode** switches (**Cloud KVS WebRTC** ↔ **Local P2P**) skip overridden cameras; unchecking **Use camera's local RTSP / RTSPS stream** restores the account's active stream mode.
+- **Credential Safety:** `rtsp_pass` is stripped from API responses and redacted from URLs in logs and diagnostics.
+
 ## Google Nest / Google Home Setup
 
 1. **Create a Device Access Project**: Open the [Google Device Access Console](https://console.nest.google.com/device-access), register (Google charges a one-time \$5 developer fee), and create a project to get your **`Project ID`**.
